@@ -1,5 +1,6 @@
 const { getAuth } = require('firebase-admin/auth')
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
+const { searchPlayers } = require('./playerNames')
 
 // firebase related commands
 const db = getFirestore()
@@ -413,27 +414,16 @@ async function isAdminUser(uid) {
     return typeof data.role === 'string' && data.role.toLowerCase() === 'admin'
 }
 
-async function searchUsers(query = '', limit = 25, cursorName = null) {
-    const normalizedQuery = (query || '').trim().toLowerCase()
-    const pageSize = Math.min(Number(limit) || 25, 50)
-    let ref = usersRef.orderBy('userNameLower')
-    if (normalizedQuery) {
-        const end = `${normalizedQuery}\uf8ff`
-        ref = ref.where('userNameLower', '>=', normalizedQuery).where('userNameLower', '<=', end)
-    }
-    if (cursorName) {
-        ref = ref.startAfter(cursorName.toLowerCase())
-    }
-    const snapshot = await ref.limit(pageSize).get()
-    if (snapshot.empty) {
-        return { users: [], nextCursor: null }
-    }
-    const users = snapshot.docs.map((doc) => toPublicProfile(sanitizeUserRecord(doc.data()))).filter(Boolean)
-    const lastDoc = snapshot.docs[snapshot.docs.length - 1]
-    return {
-        users,
-        nextCursor: lastDoc ? lastDoc.get('userNameLower') : null,
-    }
+/** Finds names that are close to the query, best match first. */
+async function searchUsers(query, limit) {
+    // Firestore looks up at most 30 values at once.
+    const pageSize = Math.min(Math.max(Math.trunc(Number(limit)) || 25, 1), 30)
+    const uids = (await searchPlayers(query, pageSize)).map(({ uid }) => uid)
+    if (uids.length === 0) return { users: [], nextCursor: null }
+    const { docs } = await usersRef.where('uid', 'in', uids).get()
+    const found = new Map(docs.map((doc) => [doc.data().uid, doc.data()]))
+    const users = uids.filter((uid) => found.has(uid)).map((uid) => toPublicProfile(sanitizeUserRecord(found.get(uid))))
+    return { users, nextCursor: null }
 }
 
 async function getUserMatches(uid, limit = 10, lastMatchId = null, firstMatchId = null) {

@@ -72,7 +72,7 @@ function matchScore(query, userName) {
     return distance <= allowed ? 2 + distance : null
 }
 
-async function searchPlayers(text) {
+async function searchPlayers(text, limit = MAX_RESULTS) {
     const query = typeof text === 'string' ? simplify(text.slice(0, MAX_QUERY_LENGTH)) : ''
     if (!query) return []
     const found = []
@@ -82,7 +82,7 @@ async function searchPlayers(text) {
     }
     return found
         .sort((a, b) => a.score - b.score || a.player.userName.length - b.player.userName.length || a.player.userName.localeCompare(b.player.userName))
-        .slice(0, MAX_RESULTS)
+        .slice(0, limit)
         .map(({ player }) => player)
 }
 

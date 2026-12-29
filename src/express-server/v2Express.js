@@ -319,8 +319,8 @@ app.post('/get-player-stats', async (req, res) => {
 app.post('/search-users', async (req, res) => {
     try {
         await getAuth().verifyIdToken(req.body.idToken)
-        const { query, limit, cursor } = req.body
-        const result = await api.searchUsers(query, limit, cursor)
+        const { query, limit } = req.body
+        const result = await api.searchUsers(query, limit)
         return res.json(result)
     } catch (err) {
         console.error(err)

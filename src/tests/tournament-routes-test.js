@@ -29,6 +29,7 @@ for (const [uid, userName] of Object.entries(NAMES)) {
     db.seed(`users/${uid}@mail.test`, { uid, userName, userEmail: `${uid}@mail.test`, countryCode: 'JP', accountElo: 1300, pingLat: 5 })
 }
 const { allowWebsite, registerTournamentRoutes } = require('../express-server/tournamentRoutes')
+const { searchUsers } = require('../express-server/firebaseCalls')
 const { searchPlayers, rememberPlayer } = require('../express-server/playerNames')
 
 const app = express()
@@ -220,6 +221,37 @@ const tests = {
             assert.strictEqual(history('kuro', t.id), undefined)
         }
     },
+    async 'the bracket type can change until there are results'() {
+        const t = await setUp('single-elim', ['A', 'B', 'C', 'D'])
+        const change = (format) => t.org('update', { format })
+        const types = async () => [...new Set((await t.view()).matches.map((m) => m.bracketType))].sort()
+        await ok(change('double-elim'))
+        assert.deepStrictEqual([(await t.view()).tournament.format, await types()], ['double-elim', []])
+        await ok(t.org('generate-bracket'))
+        await ok(change('round-robin'))
+        assert.deepStrictEqual(await types(), ['round-robin'])
+        assert.strictEqual((await t.view()).matches.length, 6)
+        await refused(change('swiss'), 400, /Unknown format/)
+        await refused(t.as('kuro', 'update', { format: 'single-elim' }), 403, /Only the organizer/)
+        await ok(t.org('start'))
+        await ok(change('single-elim'))
+        const { id, slot1 } = await t.ready()
+        await ok(t.org('report-match', { matchId: id, winnerUid: slot1.uid }))
+        await refused(change('double-elim'), 400, /once results are in/)
+        await ok(t.org('update', { name: 'Renamed', format: 'single-elim' }))
+        await ok(t.org('revert-match', { matchId: id }))
+        await ok(change('double-elim'))
+        await ok(t.org('cancel'))
+        await refused(change('single-elim'), 400, /once results are in/)
+
+        const big = await setUp('single-elim')
+        await ok(big.org('add-mock-players', { count: 25 }))
+        await refused(big.org('update', { format: 'round-robin' }), 400, /up to 24/)
+        const two = await setUp('single-elim', ['A', 'B'])
+        await ok(two.org('generate-bracket'))
+        await refused(two.org('update', { format: 'double-elim' }), 400, /at least 3/)
+        assert.strictEqual((await two.view()).tournament.format, 'single-elim')
+    },
     async 'details are checked'() {
         const create = (details) => post('org', 'create', { name: 'Cup', format: 'single-elim', ...details })
         await refused(create({ name: ' ' }), 400, /name is required/)
@@ -241,6 +273,13 @@ const tests = {
         await ok(t.as('kuro', 'register'))
         await refused(t.as('kuro', 'register'), 400, /Already/)
         assert.deepStrictEqual(notices, [['tournament-changed', { tournamentId: t.id }]])
+    },
+    async 'the player search finds near misses, without private details'() {
+        const { users, nextCursor } = await searchUsers('umehra', 25)
+        assert.deepStrictEqual([users[0].uid, users[0].accountElo, nextCursor], ['umehara', 1300, null])
+        assert(!/mail\.test|pingLat/.test(JSON.stringify(users)))
+        assert.strictEqual((await searchUsers('ku', 1)).users.length, 1)
+        for (const query of ['', undefined, 'zzzzzz']) assert.deepStrictEqual((await searchUsers(query)).users, [])
     },
     async 'searching finds near misses'() {
         const search = async (query) => (await ok(post('org', 'search-players', { query }))).players.map((p) => p.userName)

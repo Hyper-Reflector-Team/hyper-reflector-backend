@@ -260,6 +260,16 @@ function cleanDetails(input) {
     return details
 }
 
+/** Makes the bracket again if there is one. Results would be lost, so it is too late once there are any. */
+function changeFormat({ tournament, registrations, matches }, format) {
+    if (!Object.hasOwn(engine.MAX_PLAYERS, format)) refuse('Unknown format')
+    if (!NOT_FINISHED.includes(tournament.status) || matches.some((m) => m.status === 'reported')) {
+        refuse('The bracket type cannot be changed once results are in')
+    }
+    if (registrations.length > engine.MAX_PLAYERS[format]) refuse(`This format allows up to ${engine.MAX_PLAYERS[format]} players`)
+    return matches.length ? { matches: buildBracket({ format }, registrations) } : {}
+}
+
 const requireFutureStart = (startDate) => {
     if (startDate && Date.parse(startDate) < Date.now()) refuse('The start date must be in the future')
 }
@@ -286,7 +296,8 @@ async function createTournament(input, organizerUid) {
 }
 
 const updateTournament = (tournamentId, input, organizerUid) =>
-    changeAsOrganizer(tournamentId, organizerUid, ({ tournament, registrations }) => {
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        const { tournament, registrations } = state
         const details = cleanDetails(input)
         if (details.maxParticipants && details.maxParticipants < registrations.length) {
             refuse('The player limit cannot be lower than the number of players')
@@ -294,7 +305,12 @@ const updateTournament = (tournamentId, input, organizerUid) =>
         if (tournament.status === 'registration_open' && details.startDate !== tournament.startDate) {
             requireFutureStart(details.startDate)
         }
-        return Object.keys(details).length ? { tournament: details } : {}
+        let remade = {}
+        if (input.format !== undefined && input.format !== tournament.format) {
+            remade = changeFormat(state, input.format)
+            details.format = input.format
+        }
+        return Object.keys(details).length ? { tournament: details, ...remade } : {}
     })
 
 async function register(tournamentId, uid) {
