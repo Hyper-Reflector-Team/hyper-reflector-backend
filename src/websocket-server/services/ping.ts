@@ -6,18 +6,21 @@ import { IncomingMessage } from 'http';
 import { connectedUsers, userLobby } from '../state';
 import { ConnectedUser, EstimatePingUsersPayload, MessageContext } from '../types';
 import { broadcastUserList, syncUserToLobby } from './lobby';
-import { DEFAULT_LOBBY_ID, TRUST_PROXY } from '../config';
+import { API_URL, DEFAULT_LOBBY_ID, TRUST_PROXY } from '../config';
 
 const serverInfo = require('../../../keys/server.ts');
 
+const LOCAL_ADDRESSES = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+
 export function extractClientIp(req: IncomingMessage) {
-    const forwarded = TRUST_PROXY ? req.headers['x-forwarded-for'] : undefined;
+    const behindProxy = TRUST_PROXY && LOCAL_ADDRESSES.has(req.socket?.remoteAddress ?? '');
+    const forwarded = behindProxy ? req.headers['x-forwarded-for'] : undefined;
     if (typeof forwarded === 'string' && forwarded.length > 0) {
         return forwarded.split(',').pop()!.trim();
     }
 
     const ip =
-        (TRUST_PROXY ? (req.headers['x-real-ip'] as string | undefined) : undefined) ||
+        (behindProxy ? (req.headers['x-real-ip'] as string | undefined) : undefined) ||
         req.socket?.remoteAddress ||
         (req.connection as any)?.remoteAddress ||
         '';
@@ -54,7 +57,7 @@ export async function populateGeoForUser(ctx: MessageContext, user: ConnectedUse
 
     try {
         await axios.post(
-            `http://${serverInfo.COTURN_IP}:${serverInfo.API_PORT}/update-user-ping`,
+            `${API_URL}/update-user-ping`,
             body,
             {
                 headers: {
@@ -149,7 +152,7 @@ export async function handleEstimatePing(ctx: MessageContext, uid: string, data:
     if (!data?.userB) return;
 
     const userAResponse = await axios.post(
-        `http://${serverInfo.COTURN_IP}:${serverInfo.API_PORT}/get-user-server`,
+        `${API_URL}/get-user-server`,
         { userUID: uid },
         {
             headers: {
@@ -204,7 +207,7 @@ export async function handleEstimatePing(ctx: MessageContext, uid: string, data:
 
     try {
         await axios.post(
-            `http://${serverInfo.COTURN_IP}:${serverInfo.API_PORT}/update-user-ping`,
+            `${API_URL}/update-user-ping`,
             body,
             {
                 headers: {

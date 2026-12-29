@@ -3,6 +3,7 @@ import axios from 'axios';
 import { connectedUsers, lobbies, rankQueue } from '../state';
 import { ConnectedUser } from '../types';
 import { broadcastUserListForUser } from './lobby';
+import { API_URL } from '../config';
 
 const serverInfo = require('../../../keys/server.ts');
 
@@ -35,7 +36,7 @@ const numberOr = (value: unknown, fallback: number) =>
 export async function fetchProfile(uid: string): Promise<Profile | null> {
     try {
         const { data } = await axios.post(
-            `http://${serverInfo.COTURN_IP}:${serverInfo.API_PORT}/get-user-server`,
+            `${API_URL}/get-user-server`,
             { userUID: uid },
             { headers: { Authorization: `Bearer ${serverInfo.SERVER_SECRET}` }, timeout: REQUEST_TIMEOUT_MS }
         );

@@ -1,0 +1,14 @@
+server.hyper-reflector.com {
+	@serverOnly path /internal /internal/* /update-user-ping* /get-user-server* /mini-game/rps-result*
+	handle @serverOnly {
+		respond 404
+	}
+
+	handle /ws {
+		reverse_proxy 127.0.0.1:3004
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:8080
+	}
+}

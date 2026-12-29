@@ -24,6 +24,9 @@ const { updateOwnProfile, validateUserName } = require('./profile')
 const { notifyProfileChanged } = require('./profileNotifier')
 const { registerTournamentRoutes } = require('./tournamentRoutes')
 
+// Behind the reverse proxy, read player addresses from it so the rate limit counts each player separately.
+if (process.env.VNEW_TRUST_PROXY === '1') app.set('trust proxy', 'loopback')
+
 app.use(express.json()) // for parsing application/json
 const apiLimiter = rateLimit({
     windowMs: 1 * 60 * 1000,

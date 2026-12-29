@@ -35,8 +35,9 @@ pm2 save
 
 After pulling new code, run `npm run build` again and then `pm2 restart express sockets holepuncher spectate-relay`.
 
-If a reverse proxy sits in front of the websocket server, start it with VNEW_TRUST_PROXY=1 so it reads player addresses from
-x-forwarded-for. Leave it unset otherwise, because players can fake that header.
+On the live server, Caddy handles HTTPS and passes requests on to the API and, for /ws, the websocket server. Its config is
+deploy/Caddyfile. Both services then need VNEW_TRUST_PROXY=1, which ecosystem.config.js sets, so they read player addresses from
+x-forwarded-for. They only trust that header from a proxy on the same machine.
 
 - service_account_key.json (used by both the API and the websocket server)
   // service account key will come from google cloud platform, and you'll need this to host the firebase server.

@@ -22,7 +22,7 @@ import {
     syncUserToLobby,
     toPublicUser,
 } from './services/lobby';
-import { DEFAULT_LOBBY_ID, GUEST_TICKET_TTL_MS, JOIN_REFUSED_CLOSE_CODE } from './config';
+import { API_URL, DEFAULT_LOBBY_ID, GUEST_TICKET_TTL_MS, JOIN_REFUSED_CLOSE_CODE } from './config';
 import { handleEstimatePing, populateGeoForUser } from './services/ping';
 import { verifyLogin } from './services/auth';
 import { fetchProfile, PLACEHOLDER_PROFILE, retryProfile } from './services/profile';
@@ -1032,7 +1032,7 @@ async function finalizeMiniGameSession(
     if (winnerUid && loserUid && outcome !== 'draw') {
         try {
             const result = await axios.post(
-                `http://${serverInfo.COTURN_IP}:${serverInfo.API_PORT}/mini-game/rps-result`,
+                `${API_URL}/mini-game/rps-result`,
                 {
                     challengerUid: session.challengerId,
                     opponentUid: session.opponentId,
