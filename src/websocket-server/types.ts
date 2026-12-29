@@ -29,6 +29,7 @@ export interface ConnectedUser extends SocketUser {
     ws: AugmentedWebSocket;
     joinedAt: number;
     lastHeartbeat: number;
+    profileLoaded?: boolean;
     ip?: string;
     pingLat?: number;
     pingLon?: number;
@@ -56,15 +57,13 @@ export type UpdateSocketStatePayload = {
 export type EstimatePingUsersPayload = {
     userA: { id: string; stability?: boolean };
     userB: { id: string; stability?: boolean };
-    __tries?: number;
 };
 
 export type SignalMessage =
-    | { type: 'join'; user: SocketUser; lobbyId?: string; pass?: string }
+    | { type: 'join'; idToken: string; user: SocketUser; lobbyId?: string; pass?: string }
     | { type: 'updateSocketState'; data: UpdateSocketStatePayload }
-    | { type: 'updateProfile'; user: SocketUser }
-    | { type: 'createLobby'; lobbyId: string; pass?: string; user: SocketUser; isPrivate?: boolean; gameName?: string }
-    | { type: 'changeLobby'; newLobbyId: string; pass?: string; user: SocketUser }
+    | { type: 'createLobby'; lobbyId: string; pass?: string; isPrivate?: boolean; gameName?: string }
+    | { type: 'changeLobby'; newLobbyId: string; pass?: string }
     | {
           type: 'request-match';
           challengerId: string;
@@ -146,7 +145,7 @@ export type SignalMessage =
           opponentId?: string;
           lobbyId?: string;
       }
-    | { type: 'subscribeLobby'; lobbyId: string; pass?: string; user: SocketUser }
+    | { type: 'subscribeLobby'; lobbyId: string; pass?: string }
     | { type: 'unsubscribeLobby'; lobbyId: string }
     | { type: 'updateLobbyGame'; lobbyId: string; gameName: string }
     | { type: 'rank-queue-accept'; matchId: string; uid: string }
@@ -154,6 +153,9 @@ export type SignalMessage =
     | { type: 'tournament-subscribe'; tournamentId: string; uid: string }
     | { type: 'tournament-unsubscribe'; tournamentId: string; uid: string }
     | { type: 'tournament-changed'; tournamentId: string; uid: string }
+    | { type: 'code-create'; gameName: string }
+    | { type: 'code-join'; code: string }
+    | { type: 'code-cancel' }
     | { type: 'spectate-request'; matchId: string; uid: string };
 
 export type RankQueueEntry = {
@@ -170,6 +172,7 @@ export type MessageHandler = (ctx: MessageContext, message: SignalMessage) => Pr
 
 export type AugmentedWebSocket = WebSocket & {
     uid?: string;
+    guestUid?: string;
     isAlive?: boolean;
 };
 

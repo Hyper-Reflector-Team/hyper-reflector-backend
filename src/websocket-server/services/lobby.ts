@@ -1,6 +1,6 @@
 import WebSocket, { WebSocketServer } from 'ws';
 import { connectedUsers, lobbies, lobbyMeta, lobbyTimeouts, userLobby, userSubscriptions } from '../state';
-import { ConnectedUser } from '../types';
+import { AugmentedWebSocket, ConnectedUser } from '../types';
 import { DEFAULT_LOBBY_ID, LOBBY_IDLE_TIMEOUT_MS } from '../config';
 
 export function ensureLobby(lobbyId: string): Map<string, ConnectedUser> {
@@ -10,9 +10,43 @@ export function ensureLobby(lobbyId: string): Map<string, ConnectedUser> {
     return lobbies.get(lobbyId)!;
 }
 
-function toPublicUser(user: ConnectedUser) {
-    const { ws: _ws, ...rest } = user;
-    return rest;
+const PUBLIC_USER_FIELDS = [
+    'uid',
+    'userName',
+    'displayName',
+    'userProfilePic',
+    'userTitle',
+    'accountElo',
+    'rpsElo',
+    'countryCode',
+    'knownAliases',
+    'lastKnownPings',
+    'stability',
+    'winStreak',
+    'longestWinStreak',
+    'isRankQueued',
+    'isAfk',
+    'currentMatchId',
+    'lobbyId',
+] as const;
+
+export function toPublicUser(user: ConnectedUser): Record<string, unknown> {
+    return Object.fromEntries(
+        PUBLIC_USER_FIELDS.filter((field) => user[field] !== undefined).map((field) => [field, user[field]])
+    );
+}
+
+export function canEnterLobby(lobbyId: string, pass?: string): boolean {
+    if (lobbyId === DEFAULT_LOBBY_ID) return true;
+    const requiredPass = lobbyMeta.get(lobbyId)?.pass;
+    return !requiredPass || requiredPass === (pass ?? '');
+}
+
+/** Restores a private lobby from a returning member's saved password. Never locks a lobby already in use. */
+export function restoreLobbyPassword(lobbyId: string, pass: string | undefined, ownerUid: string) {
+    if (!pass || lobbyId === DEFAULT_LOBBY_ID) return;
+    if (lobbyMeta.has(lobbyId) || lobbies.has(lobbyId)) return;
+    lobbyMeta.set(lobbyId, { pass, isPrivate: true, ownerUid, gameName: undefined });
 }
 
 export function syncUserToLobby(uid: string, lobbyId: string) {
@@ -115,13 +149,17 @@ export function removeUserFromLobby(uid: string, lobbyId: string, wss?: WebSocke
     }
 }
 
+/** Guests and connections that haven't logged in don't get lobby or match updates. */
+export function joinedClients(wss: WebSocketServer) {
+    return [...wss.clients].filter((client) => (client as AugmentedWebSocket).uid);
+}
+
 export function broadcastLobbyCounts(wss: WebSocketServer) {
     const updates = [...lobbies.entries()].map(([lobbyId, members]) => {
         const meta = lobbyMeta.get(lobbyId);
         return {
             name: lobbyId,
             users: members.size,
-            pass: meta?.pass ?? '',
             isPrivate: meta?.isPrivate ?? false,
             gameName: meta?.gameName ?? '',
             ownerUid: meta?.ownerUid ?? '',
@@ -133,7 +171,7 @@ export function broadcastLobbyCounts(wss: WebSocketServer) {
         updates,
     });
 
-    wss.clients.forEach((client) => {
+    joinedClients(wss).forEach((client) => {
         if (client.readyState === WebSocket.OPEN) {
             client.send(payload);
         }
@@ -146,7 +184,7 @@ export function broadcastLobbyRemoved(lobbyId: string, wss: WebSocketServer) {
         lobbyId,
     });
 
-    wss.clients.forEach((client) => {
+    joinedClients(wss).forEach((client) => {
         if (client.readyState === WebSocket.OPEN) {
             client.send(payload);
         }
@@ -221,7 +259,7 @@ export function broadcastUserMessage(
 export function broadcastKillPeer(userUID: string | undefined, wss: WebSocketServer) {
     if (!userUID) return;
 
-    wss.clients.forEach((client) => {
+    joinedClients(wss).forEach((client) => {
         if (client.readyState === WebSocket.OPEN) {
             client.send(
                 JSON.stringify({
@@ -233,15 +271,14 @@ export function broadcastKillPeer(userUID: string | undefined, wss: WebSocketSer
     });
 }
 
-export function disconnectUserFromUsers(userUID: string, wss: WebSocketServer) {
-    wss.clients.forEach((client) => {
-        if (client.readyState === WebSocket.OPEN) {
-            client.send(
-                JSON.stringify({
-                    type: 'matchEndedClose',
-                    userUID,
-                })
-            );
-        }
-    });
+export function broadcastUserListForUser(uid: string) {
+    const lobbiesToBroadcast = new Set<string>();
+    for (const [lobbyId, lobby] of lobbies.entries()) {
+        if (lobby.has(uid)) lobbiesToBroadcast.add(lobbyId);
+    }
+    if (lobbiesToBroadcast.size === 0) {
+        broadcastUserList(userLobby.get(uid) ?? DEFAULT_LOBBY_ID);
+        return;
+    }
+    for (const lobbyId of lobbiesToBroadcast) broadcastUserList(lobbyId);
 }

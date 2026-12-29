@@ -13,11 +13,21 @@ const COTURN_IP = SERVER_IP_STRING // this is the server IP, i suggest running t
 const COTURN_PORT = SERVER_PORT  // this is the server port
 const API_PORT = API_PORT -- this is the express servers port
 const SERVER_SECRET = 'some-secret-code-for-server-only-requests'
+const MATCH_SECRET = 'a-different-secret-of-at-least-32-characters' // signs match tickets, must not be the same as SERVER_SECRET
 
-module.exports = { COTURN_IP, COTURN_PORT, API_PORT }
+module.exports = { COTURN_IP, COTURN_PORT, API_PORT, SERVER_SECRET, MATCH_SECRET }
 
 ```
 
-- service_account_key.json
+Generate a secret with: node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
+The servers refuse to start when a secret they need is missing.
+
+The hole puncher reads MATCH_SECRET from its environment. `npm run holepuncher` passes it along from keys/server.ts;
+if you run a compiled binary instead, set MATCH_SECRET to the same value yourself.
+
+If a reverse proxy sits in front of the websocket server, start it with VNEW_TRUST_PROXY=1 so it reads player addresses from
+x-forwarded-for. Leave it unset otherwise, because players can fake that header.
+
+- service_account_key.json (used by both the API and the websocket server)
   // service account key will come from google cloud platform, and you'll need this to host the firebase server.
   // you can create your own firebase account for local testing and use that service_account_key.json

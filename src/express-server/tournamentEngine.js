@@ -193,6 +193,9 @@ function generateBracket(participants, format) {
     if (format !== 'single-elim' && format !== 'double-elim') {
         throw new Error(`Unknown format: ${format}`)
     }
+    if (format === 'double-elim' && participants.length < 4) {
+        throw new Error('Double elimination needs at least 4 players')
+    }
     if (format === 'double-elim' && !isPowerOfTwo(participants.length)) {
         throw new Error('Double elimination requires a power-of-2 participant count in this version — byes are single-elimination only for now.')
     }
@@ -285,6 +288,44 @@ function advanceMatch(existingMatches, matchId, winnerUid) {
     return { matches, completed: true, placements }
 }
 
+function assignSlot(existingMatches, matchId, slotNum, participant) {
+    const matches = existingMatches.map((m) => ({ ...m }))
+    const target = findMatch(matches, matchId)
+    const targetField = slotNum === 1 ? 'slot1' : 'slot2'
+    const firstRound = matches.filter((m) => m.bracketType === 'winners' && m.round === 1)
+
+    if (!firstRound.includes(target)) {
+        throw new Error('Only winners-bracket round-1 slots can be reassigned')
+    }
+    if (target.status === 'reported' || target.status === 'bye') {
+        throw new Error('This match has already been played and can no longer be reassigned')
+    }
+    if (!participant && matches.some((m) => m.bracketType === 'grand-finals')) {
+        throw new Error('Double elimination slots cannot be left empty')
+    }
+
+    const changed = new Set([target])
+    if (participant) {
+        for (const match of firstRound) {
+            for (const field of ['slot1', 'slot2']) {
+                if (match[field]?.uid !== participant.uid || (match === target && field === targetField)) continue
+                if (match.status === 'reported' || match.status === 'bye') {
+                    throw new Error('That player has already played and can no longer be moved')
+                }
+                match[field] = target[targetField]
+                changed.add(match)
+            }
+        }
+    }
+    target[targetField] = makeSlot(participant)
+
+    for (const match of changed) {
+        if (!match.slot1?.uid && !match.slot2?.uid) throw new Error('A match needs at least one player')
+        if (match.slot1 && match.slot2) match.status = 'ready'
+    }
+    return { matches, changed: [...changed] }
+}
+
 function revertMatch(existingMatches, matchId) {
     const matches = existingMatches.map((m) => ({ ...m }))
     const match = findMatch(matches, matchId)
@@ -329,5 +370,6 @@ module.exports = {
     standardSeedOrder,
     generateBracket,
     advanceMatch,
+    assignSlot,
     revertMatch,
 }

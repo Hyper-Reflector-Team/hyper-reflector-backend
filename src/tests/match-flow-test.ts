@@ -17,8 +17,8 @@
  *     match-start even when WebRTC setup fails gracefully.
  *
  *   CHALLENGE MODE  (--target <uid>)
- *     Bot challenges your real account directly via request-match (bypasses WebRTC).
- *     Good for quickly testing the match-start + hole punch path in isolation.
+ *     Bot challenges your real account and starts the match once you accept in the app.
+ *     Good for quickly testing the match-start + hole punch path.
  *
  *   WEBRTC CHALLENGE MODE  (--webrtc --target <uid>)
  *     Bot discovers which lobbies the target is in, picks one at random, and sends
@@ -39,7 +39,7 @@
  *     Useful when the app isn't running.
  *
  * Prerequisites:
- *   - Signal server running    (npm run sockets)
+ *   - Signal server running    (npm run sockets:test, which accepts the bots' test logins)
  *   - Hole punch server running (npm run holepuncher)
  *   - For wait/challenge modes: app open and logged in
  *
@@ -65,7 +65,7 @@
  * All options:
  *   --wait               Wait-for-challenge mode
  *   --target <uid>       Challenge mode: your Firebase UID
- *   --webrtc             Use webrtc-ping-offer instead of request-match (requires --target)
+ *   --webrtc             Stop after the challenge is answered (requires --target)
  *   --rank               Ranked queue mode (two bots)
  *   --rank-decline       Ranked queue: Bot B declines the match
  *   --rank-timeout       Ranked queue: neither bot accepts (tests 30s timeout)
@@ -181,6 +181,12 @@ function wsSend(ws: WebSocket, payload: object) {
   ws.send(JSON.stringify(payload))
 }
 
+// Only accepted by a server started with: npm run sockets:test
+const testToken = (uid: string) => `test:${uid}`
+
+// The smallest offer a real browser will accept and answer
+const EMPTY_OFFER = { type: 'offer', sdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n' }
+
 function disconnectBot(ws: WebSocket, uid: string) {
   try {
     if (ws.readyState === WebSocket.OPEN) {
@@ -194,7 +200,7 @@ function disconnectBot(ws: WebSocket, uid: string) {
 
 type PeerInfo = { address: string; port: number; matchId: string }
 
-function holePunch(uid: string, peerUid: string, host: string, port: number): Promise<PeerInfo> {
+function holePunch(uid: string, ticket: string, host: string, port: number): Promise<PeerInfo> {
   return new Promise((resolve, reject) => {
     const sock = dgram.createSocket('udp4')
     const timer = setTimeout(() => {
@@ -218,7 +224,7 @@ function holePunch(uid: string, peerUid: string, host: string, port: number): Pr
       reject(new Error(`UDP error for ${uid}: ${e.message}`))
     })
     sock.bind(0, () => {
-      const buf = Buffer.from(JSON.stringify({ uid, peerUid, kill: false }))
+      const buf = Buffer.from(JSON.stringify({ ticket, kill: false }))
       sock.send(buf, port, host, (e) => {
         if (e) { clearTimeout(timer); try { sock.close() } catch {}; reject(e) }
       })
@@ -285,7 +291,7 @@ async function runWaitMode(cfg: ReturnType<typeof parseArgs>) {
     process.exit(1)
   }
 
-  wsSend(ws, { type: 'join', user: BOT, lobbyId: BOT.lobbyId })
+  wsSend(ws, { type: 'join', idToken: testToken(BOT.uid), user: BOT, lobbyId: BOT.lobbyId })
   try {
     await waitFor(ws, p => p.type === 'connected-users')
     ok(`Bot joined "${BOT.lobbyId}"`)
@@ -348,7 +354,7 @@ async function runWaitMode(cfg: ReturnType<typeof parseArgs>) {
     inf(`Registering bot with ${cfg.punchHost}:${cfg.punchPort}...`)
     inf('The app Rust proxy is registering the other side — waiting for the pair...')
     try {
-      const peer = await holePunch(BOT.uid, challengerUid, cfg.punchHost, cfg.punchPort)
+      const peer = await holePunch(BOT.uid, matchStart.ticket, cfg.punchHost, cfg.punchPort)
       ok('Hole punch exchange complete')
       inf(`Bot sees you at ${peer.address}:${peer.port}`)
       inf(`matchId from punch server: ${peer.matchId || 'n/a'}`)
@@ -386,8 +392,8 @@ async function runWaitMode(cfg: ReturnType<typeof parseArgs>) {
 }
 
 // ── CHALLENGE MODE ────────────────────────────────────────────────────────────
-// Bot discovers which lobbies the target is in, picks one randomly, and sends
-// request-match directly to your real UID (bypasses WebRTC).
+// Bot discovers which lobbies the target is in, picks one randomly, challenges
+// your real UID, and requests the match once you accept.
 
 async function runChallengeMode(cfg: ReturnType<typeof parseArgs>) {
   const runId = Date.now()
@@ -434,7 +440,7 @@ async function runChallengeMode(cfg: ReturnType<typeof parseArgs>) {
   }
   ws.on('message', lobbyDataHandler)
 
-  wsSend(ws, { type: 'join', user: BOT, lobbyId: INITIAL_LOBBY })
+  wsSend(ws, { type: 'join', idToken: testToken(BOT.uid), user: BOT, lobbyId: INITIAL_LOBBY })
   try {
     await waitFor(ws, p => p.type === 'connected-users')
     ok(`Bot joined "${INITIAL_LOBBY}"`)
@@ -476,13 +482,26 @@ async function runChallengeMode(cfg: ReturnType<typeof parseArgs>) {
   ok(`Target found in ${targetLobbies.length} lobby(ies): ${targetLobbies.join(', ')}`)
   ok(`Chosen lobby: "${chosenLobby}"`)
 
-  header('Step 3: Request Match')
+  header('Step 3: Challenge + Request Match')
   wsSend(ws, {
     type: 'sendMessage',
     sender: { uid: BOT.uid, userName: BOT.userName, lobbyId: chosenLobby },
     message: "Here's johnny!",
   })
-  log('info', `Bot challenging ${cfg.targetUid} in "${chosenLobby}"...`)
+  log('info', `Bot challenging ${cfg.targetUid} in "${chosenLobby}" — accept it in the app within 60 seconds...`)
+  wsSend(ws, { type: 'webrtc-ping-offer', to: cfg.targetUid, from: BOT.uid, offer: EMPTY_OFFER, lobbyId: chosenLobby })
+  try {
+    const response = await waitFor(
+      ws,
+      p => (p.type === 'webrtc-ping-answer' || p.type === 'webrtc-ping-decline') && p.from === cfg.targetUid,
+      60_000
+    )
+    if (response.type === 'webrtc-ping-decline') throw new Error('challenge was declined')
+    ok('Challenge accepted')
+  } catch (e: any) {
+    fail(`No accepted challenge: ${e.message}`)
+    disconnectBot(ws, BOT.uid); process.exit(1)
+  }
   wsSend(ws, {
     type: 'request-match',
     challengerId: BOT.uid,
@@ -509,7 +528,7 @@ async function runChallengeMode(cfg: ReturnType<typeof parseArgs>) {
     header('Step 4: Hole Punch (bot side)')
     inf(`Registering with ${cfg.punchHost}:${cfg.punchPort}...`)
     try {
-      const peer = await holePunch(BOT.uid, cfg.targetUid, cfg.punchHost, cfg.punchPort)
+      const peer = await holePunch(BOT.uid, matchStart.ticket, cfg.punchHost, cfg.punchPort)
       ok('Hole punch complete')
       inf(`Bot sees target at ${peer.address}:${peer.port}`)
     } catch (e: any) {
@@ -558,8 +577,8 @@ async function runBotVsBotMode(cfg: ReturnType<typeof parseArgs>) {
   }
 
   header('Step 2: Join Lobby')
-  wsSend(wsA, { type: 'join', user: BOT_A, lobbyId: BOT_A.lobbyId })
-  wsSend(wsB, { type: 'join', user: BOT_B, lobbyId: BOT_B.lobbyId })
+  wsSend(wsA, { type: 'join', idToken: testToken(BOT_A.uid), user: BOT_A, lobbyId: BOT_A.lobbyId })
+  wsSend(wsB, { type: 'join', idToken: testToken(BOT_B.uid), user: BOT_B, lobbyId: BOT_B.lobbyId })
   try {
     await Promise.all([
       waitFor(wsA, p => p.type === 'connected-users'),
@@ -615,8 +634,8 @@ async function runBotVsBotMode(cfg: ReturnType<typeof parseArgs>) {
     log('info', `Both bots registering with ${cfg.punchHost}:${cfg.punchPort}...`)
     try {
       const [peerA, peerB] = await Promise.all([
-        holePunch(BOT_A.uid, BOT_B.uid, cfg.punchHost, cfg.punchPort),
-        holePunch(BOT_B.uid, BOT_A.uid, cfg.punchHost, cfg.punchPort),
+        holePunch(BOT_A.uid, matchStartA.ticket, cfg.punchHost, cfg.punchPort),
+        holePunch(BOT_B.uid, matchStartB.ticket, cfg.punchHost, cfg.punchPort),
       ])
       ok('Hole punch exchange complete')
       inf(`Bot A sees Bot B at ${peerA.address}:${peerA.port}`)
@@ -722,7 +741,7 @@ async function runWebrtcChallengeMode(cfg: ReturnType<typeof parseArgs>) {
   }
   ws.on('message', lobbyDataHandler)
 
-  wsSend(ws, { type: 'join', user: BOT, lobbyId: INITIAL_LOBBY })
+  wsSend(ws, { type: 'join', idToken: testToken(BOT.uid), user: BOT, lobbyId: INITIAL_LOBBY })
   try {
     await waitFor(ws, p => p.type === 'connected-users')
     ok(`Bot joined "${INITIAL_LOBBY}"`)
@@ -768,12 +787,11 @@ async function runWebrtcChallengeMode(cfg: ReturnType<typeof parseArgs>) {
     sender: { uid: BOT.uid, userName: BOT.userName, lobbyId: chosenLobby },
     message: "Here's johnny!",
   })
-  const dummyOffer = { type: 'offer', sdp: 'v=0\r\n' }
   wsSend(ws, {
     type:    'webrtc-ping-offer',
     to:      cfg.targetUid,
     from:    BOT.uid,
-    offer:   dummyOffer,
+    offer:   EMPTY_OFFER,
     lobbyId: chosenLobby,
   })
   ok(`webrtc-ping-offer sent to ${cfg.targetUid} with lobbyId "${chosenLobby}"`)
@@ -875,8 +893,8 @@ async function runRankQueueMode(cfg: ReturnType<typeof parseArgs>) {
 
   // Step 2 — join lobby
   header('Step 2: Join Lobby')
-  wsSend(wsA, { type: 'join', user: BOT_A, lobbyId: BOT_A.lobbyId })
-  wsSend(wsB, { type: 'join', user: BOT_B, lobbyId: BOT_B.lobbyId })
+  wsSend(wsA, { type: 'join', idToken: testToken(BOT_A.uid), user: BOT_A, lobbyId: BOT_A.lobbyId })
+  wsSend(wsB, { type: 'join', idToken: testToken(BOT_B.uid), user: BOT_B, lobbyId: BOT_B.lobbyId })
   try {
     await Promise.all([
       waitFor(wsA, p => p.type === 'connected-users'),
@@ -1006,8 +1024,8 @@ async function runRankQueueMode(cfg: ReturnType<typeof parseArgs>) {
     log('info', `Both bots registering with ${cfg.punchHost}:${cfg.punchPort}...`)
     try {
       const [peerA, peerB] = await Promise.all([
-        holePunch(BOT_A.uid, BOT_B.uid, cfg.punchHost, cfg.punchPort),
-        holePunch(BOT_B.uid, BOT_A.uid, cfg.punchHost, cfg.punchPort),
+        holePunch(BOT_A.uid, matchStartA.ticket, cfg.punchHost, cfg.punchPort),
+        holePunch(BOT_B.uid, matchStartB.ticket, cfg.punchHost, cfg.punchPort),
       ])
       ok('Hole punch exchange complete')
       inf(`Bot A sees Bot B at ${peerA.address}:${peerA.port}`)
@@ -1149,7 +1167,7 @@ async function runPingBotMode(cfg: ReturnType<typeof parseArgs>) {
 
     ws.on('open', () => {
       ok(`Connected — joining "${LOBBY_ID}" as "${BOT.userName}" (uid: ${BOT_UID})`)
-      wsSend(ws, { type: 'join', user: BOT, lobbyId: LOBBY_ID, pass: '' })
+      wsSend(ws, { type: 'join', idToken: testToken(BOT.uid), user: BOT, lobbyId: LOBBY_ID, pass: '' })
     })
 
     ws.on('message', (raw: WebSocket.RawData) => {

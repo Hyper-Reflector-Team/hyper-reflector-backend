@@ -1,24 +1,11 @@
 const { getAuth } = require('firebase-admin/auth')
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
-const gravatar = require('gravatar.js')
-const axios = require('axios')
-const dataConverter = require('./data')
-const { calculateNewElo } = require('./utils')
-const serverInfo = require('../../keys/server.ts')
 
 // firebase related commands
 const db = getFirestore()
 
-// UIDs allowed to upload matches against mock/unknown opponents (dev/testing only)
-const MOCK_UPLOAD_WHITELIST = new Set([
-    'LcPLpfKXB0ON0UoIP9esWe73UJu2', // DEV
-])
-
 const usersRef = db.collection('users')
 const logInUserRef = db.collection('logged-in')
-const winStreaksRef = db.collection('user-win-streaks')
-const SIGNAL_PORT = process.env.VNEW_SIGNAL_PORT || serverInfo?.SIGNAL_PORT || '3004'
-const SIGNAL_HOST = process.env.VNEW_SIGNAL_HOST || serverInfo?.COTURN_IP || '127.0.0.1'
 const DEFAULT_RPS_ELO = 1200
 
 function sanitizeUserRecord(data) {
@@ -90,68 +77,6 @@ function calculateEloRating(current, opponent, score, k = 32) {
     const expected = 1 / (1 + Math.pow(10, (opponent - current) / 400))
     const nextRating = current + k * (score - expected)
     return Math.max(0, Math.round(nextRating))
-}
-
-async function upsertUserWinStreak(uid, current, longest) {
-    if (!uid) return
-    const userDoc = await getUserDocByUid(uid)
-    if (userDoc) {
-        await userDoc.ref.set(
-            {
-                winStreak: current,
-                longestWinStreak: longest,
-            },
-            { merge: true }
-        )
-    }
-}
-
-async function updateWinStreakRecord(uid, playerWon) {
-    if (!uid) return null
-    const result = await db.runTransaction(async (transaction) => {
-        const docRef = winStreaksRef.doc(uid)
-        const snapshot = await transaction.get(docRef)
-        const data = snapshot.exists ? snapshot.data() : {}
-        const safeCurrent = typeof data.current === 'number' ? data.current : 0
-        const safeLongest = typeof data.longest === 'number' ? data.longest : 0
-        const nextCurrent = playerWon ? safeCurrent + 1 : 0
-        const nextLongest = Math.max(nextCurrent, safeLongest)
-        transaction.set(
-            docRef,
-            {
-                current: nextCurrent,
-                longest: nextLongest,
-                lastResult: playerWon ? 'win' : 'loss',
-                updatedAt: Date.now(),
-            },
-            { merge: true }
-        )
-        return { current: nextCurrent, longest: nextLongest }
-    })
-    await upsertUserWinStreak(uid, result.current, result.longest)
-    return result
-}
-
-async function notifySocketWinStreak(uid, winStreak) {
-    if (!uid || typeof winStreak !== 'number') return
-    try {
-        await axios.post(
-            `http://${SIGNAL_HOST}:${SIGNAL_PORT}/internal/win-streak`,
-            {
-                uid,
-                winStreak,
-            },
-            {
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${serverInfo.SERVER_SECRET}`,
-                },
-                timeout: 2500,
-            }
-        )
-    } catch (error) {
-        console.warn('Failed to notify websocket server about win streak update', error.message || error)
-    }
 }
 
 async function recordRpsResult({ challengerUid, opponentUid, winnerUid }) {
@@ -259,7 +184,7 @@ async function createAccount({ name, email }, token) {
     if (!token) return
     const querySnapshot = await usersRef.where('uid', '==', token).get()
     if (querySnapshot.empty) {
-        await usersRef.doc(email).set({
+        await usersRef.doc(email).create({
             userEmail: email,
             userName: name,
             userNameLower: name.toLowerCase(),
@@ -281,75 +206,14 @@ async function createAccount({ name, email }, token) {
     }
 }
 
-async function updateUserData(data, token) {
-    if (!token) return
-
-    const allowedFields = [
-        'userName',
-        'userTitle',
-        'knownAliases',
-        'countryCode',
-        'lastKnownPings',
-        'pingLat',
-        'pingLon',
-        'userProfilePic',
-        'gravEmail',
-        'winStreak',
-        'elo',
-    ]
-    const validData = Object.keys(data)
-        .filter((key) => allowedFields.includes(key))
-        .reduce((obj, key) => ({ ...obj, [key]: data[key] }), {})
-
-    if (Object.keys(validData).length === 0) return null
-
-    const currentUserSnapshot = await usersRef.where('uid', '==', token).get()
-    if (currentUserSnapshot.empty) return null
-
-    const userDocRef = currentUserSnapshot.docs[0].ref
-    const currentUserData = currentUserSnapshot.docs[0].data()
-
+/** Location details worked out by the websocket server, never sent by players. */
+async function updateUserLocation(data, uid) {
     const updates = {}
-
-    for (const key of Object.keys(validData)) {
-        const newValue = validData[key]
-        const currentValue = currentUserData[key]
-
-        if (newValue !== currentValue) {
-            updates[key] = newValue
-        }
+    for (const field of ['countryCode', 'lastKnownPings', 'pingLat', 'pingLon']) {
+        if (data[field] !== undefined) updates[field] = data[field]
     }
-
-    if (validData.gravEmail) {
-        try {
-            const newProfilePic = await gravatar.resolve(validData.gravEmail)
-
-            if (newProfilePic && newProfilePic !== currentUserData.userProfilePic) {
-                updates.userProfilePic = newProfilePic
-                if (validData.gravEmail !== currentUserData.gravEmail) {
-                    updates.gravEmail = validData.gravEmail
-                }
-            }
-        } catch (err) {
-            updates.userProfilePic = null
-        }
-    }
-
-    if (Object.keys(updates).length === 0) {
-        console.log('No changes to update.')
-        return
-    }
-
-    await userDocRef.set(updates, { merge: true })
-
-    if (updates.userName) {
-        await userDocRef.update({
-            knownAliases: FieldValue.arrayUnion(updates.userName),
-            userNameLower: updates.userName.toLowerCase(),
-        })
-    }
-
-    // console.log('User updated:', updates)
+    const userDoc = await getUserDocByUid(uid)
+    if (userDoc && Object.keys(updates).length) await userDoc.ref.update(updates)
 }
 
 async function getUserData(uid) {
@@ -362,6 +226,12 @@ async function getUserData(uid) {
     } else {
         return null
     }
+}
+
+function toPublicProfile(profile) {
+    if (!profile) return null
+    const { pingLat, pingLon, gravEmail, ...publicProfile } = profile
+    return publicProfile
 }
 
 async function getUserAccountByAuth(token) {
@@ -384,306 +254,6 @@ async function getCustomToken(idToken) {
 }
 
 // match related functions
-async function getUserName(uid) {
-    if (!uid) return
-    const querySnapshot = await usersRef.where('uid', '==', uid).get()
-    if (!querySnapshot.empty) {
-        return querySnapshot.docs[0].data().userName
-    } else {
-        return null
-    }
-}
-
-//get elo
-async function getUserElo(uid) {
-    if (!uid) return
-    const querySnapshot = await usersRef.where('uid', '==', uid).get()
-    if (!querySnapshot.empty) {
-        return querySnapshot.docs[0].data().accountElo || 1200
-    } else {
-        return null
-    }
-}
-
-function isMockOrUnknownOpponent(opponentUid) {
-    if (!opponentUid) return true
-    return opponentUid.startsWith('mock-') || opponentUid === 'unknown-opponent'
-}
-
-async function isRegisteredUser(targetUid) {
-    if (!targetUid) return false
-    const querySnapshot = await usersRef.where('uid', '==', targetUid).get()
-    return !querySnapshot.empty
-}
-
-async function uploadMatchData(matchData, uid) {
-    if (!uid || !matchData.matchId) return
-    if (!matchData.player1 || !matchData.player2) return
-
-    // Whitelisted admin/dev accounts can force-upload matches for any pair of
-    // players (including mock/unknown opponents) for testing purposes.
-    if (!MOCK_UPLOAD_WHITELIST.has(uid)) {
-        const isParticipant = uid === matchData.player1 || uid === matchData.player2
-        if (!isParticipant) return
-
-        const opponentUid = uid === matchData.player1 ? matchData.player2 : matchData.player1
-        if (isMockOrUnknownOpponent(opponentUid)) return
-        if (!(await isRegisteredUser(opponentUid))) return
-    }
-
-    const sessionRef = db.collection('global-matches').doc(matchData.matchId)
-    const parsed = dataConverter.parseMatchData(matchData.matchData.raw)
-    const p1Char = dataConverter.getCharacterByCode(parsed['player1-char'])
-    const p2Char = dataConverter.getCharacterByCode(parsed['player2-char'])
-    const matchResult = parsed['p1-win'] ? '1' : '2'
-    const parsedMatchUuid = parsed['match-uuid'] || parsed['matchUuid']
-    const matchUuid =
-        (typeof parsedMatchUuid === 'string' && parsedMatchUuid.length > 0
-            ? parsedMatchUuid
-            : undefined) || `${matchData.matchId}-${Date.now()}`
-    // used for updating counts
-    let p1Wins = 0
-    let p2Wins = 0
-
-    const matchEntry = {
-        // TODO fix this
-        matchData: matchData.matchData, // this is a temporary fix to prevent massive raw data explosions
-        timestamp: Date.now(),
-        matchUuid,
-        player1Char: p1Char || 'unknown',
-        player2Char: p2Char || 'unknown',
-        result: matchResult,
-        player1Super: parsed['player1-super'],
-        player2Super: parsed['player2-super'],
-    }
-
-    const entryGuardRef = db.collection('global-match-entries').doc(matchUuid)
-    const didReserveEntry = await db.runTransaction(async (transaction) => {
-        const entrySnapshot = await transaction.get(entryGuardRef)
-        if (entrySnapshot.exists) {
-            return false
-        }
-        transaction.set(entryGuardRef, {
-            matchUuid,
-            matchId: matchData.matchId,
-            createdAt: Date.now(),
-        })
-        return true
-    })
-
-    if (!didReserveEntry) {
-        console.log('Duplicate match detected globally, skipping upload:', matchUuid)
-        return
-    }
-
-    const sessionSnap = await sessionRef.get()
-
-    const luaP1Total = typeof parsed['p1-match-wins'] === 'number' ? parsed['p1-match-wins'] : null
-    const luaP2Total = typeof parsed['p2-match-wins'] === 'number' ? parsed['p2-match-wins'] : null
-    const hasLuaTotals = luaP1Total !== null && luaP2Total !== null
-
-    if (!sessionSnap.exists) {
-        console.log('snap shot did not exist')
-        if (hasLuaTotals) {
-            p1Wins = luaP1Total
-            p2Wins = luaP2Total
-        } else {
-            p1Wins = matchResult === '1' ? 1 : 0
-            p2Wins = matchResult === '2' ? 1 : 0
-        }
-        const session = {
-            sessionId: matchData.matchId,
-            player1: matchData.player1,
-            player2: matchData.player2,
-            player1Name: await getUserName(matchData.player1),
-            player2Name: await getUserName(matchData.player2),
-            matches: [matchEntry],
-            player1Wins: p1Wins,
-            player2Wins: p2Wins,
-            timestamp: Date.now(),
-        }
-
-        await sessionRef.set(session)
-    } else {
-        console.log('snap shot did exist')
-        if (hasLuaTotals) {
-            p1Wins = luaP1Total
-            p2Wins = luaP2Total
-        } else {
-            const existingSession = sessionSnap.data()
-            const allMatches = [...(existingSession.matches || []), matchEntry]
-            for (const match of allMatches) {
-                if (match.result === '1') p1Wins++
-                if (match.result === '2') p2Wins++
-            }
-        }
-
-        await sessionRef.update({
-            matches: FieldValue.arrayUnion(matchEntry),
-            player1Wins: p1Wins,
-            player2Wins: p2Wins,
-        })
-    }
-
-    // recent match session meta data for player profile
-    const player1Elo = (await getUserElo(matchData.player1)) || 1200
-    const player2Elo = (await getUserElo(matchData.player2)) || 1200
-
-    const p1Won = matchResult === '1'
-
-    const streakUpdates = new Map()
-    const streakPairs = [
-        { uid: matchData.player1, didWin: matchResult === '1' },
-        { uid: matchData.player2, didWin: matchResult === '2' },
-    ]
-
-    await Promise.all(
-        streakPairs.map(async ({ uid, didWin }) => {
-            if (!uid) return
-            const result = await updateWinStreakRecord(uid, didWin)
-            if (result) {
-                streakUpdates.set(uid, result)
-            }
-        })
-    )
-
-    const newP1Elo = calculateNewElo(player1Elo, player2Elo, p1Won)
-    const newP2Elo = calculateNewElo(player2Elo, player1Elo, !p1Won)
-
-    console.log('P1 ELO before:', player1Elo, 'P2 ELO before:', player2Elo)
-    console.log('P1 won?', p1Won, '→ P1 new ELO:', newP1Elo, 'P2 new ELO:', newP2Elo)
-
-    await setUserElo(matchData.player1, newP1Elo)
-    await setUserElo(matchData.player2, newP2Elo)
-
-    const batch = db.batch()
-    for (const player of [matchData.player1, matchData.player2]) {
-        if (!player) continue
-        const ref = db
-            .collection('recent-matches')
-            .doc(player)
-            .collection('sessions')
-            .doc(matchData.matchId)
-        batch.set(
-            ref,
-            {
-                player1Name: await getUserName(matchData.player1),
-                player2Name: await getUserName(matchData.player2),
-                player1Uid: matchData.player1 || null,
-                player2Uid: matchData.player2 || null,
-                sessionId: matchData.matchId,
-                timestamp: Date.now(),
-                p1Wins,
-                p2Wins,
-                player1Chars: FieldValue.arrayUnion({ char: p1Char || null, super: parsed['player1-super'] ?? null }),
-                player2Chars: FieldValue.arrayUnion({ char: p2Char || null, super: parsed['player2-super'] ?? null }),
-            },
-            { merge: true }
-        )
-
-        const statsRef = db.collection('player-stats').doc(player)
-        const whichPlayer = matchData.player1 === player ? '1' : '2'
-        const playerWon = matchResult === whichPlayer ? true : false
-        const character = whichPlayer === '1' ? p1Char : p2Char
-        const superIndex = whichPlayer === '1' ? parsed['player1-super'] : parsed['player2-super']
-        const accountElo = whichPlayer === '1' ? newP1Elo : newP2Elo
-        const streakInfo = streakUpdates.get(player) || null
-        batch.set(
-            statsRef,
-            {
-                accountElo: accountElo,
-                totalGames: FieldValue.increment(1),
-                totalWins: playerWon ? FieldValue.increment(1) : FieldValue.increment(0),
-                totalLosses: !playerWon ? FieldValue.increment(1) : FieldValue.increment(0),
-                winStreak: streakInfo ? streakInfo.current : 0,
-                longestWinStreak: streakInfo
-                    ? streakInfo.longest
-                    : FieldValue.increment(0),
-                // send data back to increase streak on websocket end
-                characters: {
-                    [`${character}`]: {
-                        picks: FieldValue.increment(1),
-                        superChoice: {
-                            [`${superIndex}`]: {
-                                wins:
-                                    matchResult === whichPlayer
-                                        ? FieldValue.increment(1)
-                                        : FieldValue.increment(0),
-                                losses:
-                                    matchResult !== whichPlayer
-                                        ? FieldValue.increment(1)
-                                        : FieldValue.increment(0),
-                            },
-                        },
-                    },
-                },
-                lastUpdated: Date.now(),
-            },
-            { merge: true }
-        )
-    }
-
-    await batch.commit()
-
-    if (streakUpdates.size) {
-        await Promise.allSettled(
-            [...streakUpdates.entries()].map(([uid, info]) => notifySocketWinStreak(uid, info.current))
-        )
-    }
-
-    // Update global stats
-    const globalStatsRef = db.collection('global-stats').doc('global-match-stats')
-    try {
-        await globalStatsRef.set(
-            {
-                globalNumberOfMatches: FieldValue.increment(1),
-                globalWinCount: {
-                    [`${matchResult}`]: FieldValue.increment(1),
-                },
-                globalCharacterChoice: {
-                    [`${p1Char}`]: {
-                        picks: FieldValue.increment(1),
-                        superChoice: {
-                            [`${parsed['player1-super']}`]: {
-                                wins:
-                                    matchResult === '1'
-                                        ? FieldValue.increment(1)
-                                        : FieldValue.increment(0),
-                                losses:
-                                    matchResult === '2'
-                                        ? FieldValue.increment(1)
-                                        : FieldValue.increment(0),
-                            },
-                        },
-                    },
-                    [`${p2Char}`]: {
-                        picks: FieldValue.increment(1),
-                        superChoice: {
-                            [`${parsed['player2-super']}`]: {
-                                wins:
-                                    matchResult === '1'
-                                        ? FieldValue.increment(1)
-                                        : FieldValue.increment(0),
-                                losses:
-                                    matchResult === '2'
-                                        ? FieldValue.increment(1)
-                                        : FieldValue.increment(0),
-                            },
-                        },
-                    },
-                },
-            },
-            { merge: true }
-        )
-
-        console.log(`Match ${matchData.matchId} successfully uploaded and stats updated.`)
-    } catch (error) {
-        console.error('Error updating global stats:', error)
-    }
-
-    console.log(`Uploaded match (as part of session ${matchData.matchId})`)
-}
-
 async function getGlobalSet(uid, matchId) {
     if (!uid) return null
     const setCollectionRef = db.collection('global-matches').doc(matchId)
@@ -856,7 +426,7 @@ async function searchUsers(query = '', limit = 25, cursorName = null) {
     if (snapshot.empty) {
         return { users: [], nextCursor: null }
     }
-    const users = snapshot.docs.map((doc) => sanitizeUserRecord(doc.data())).filter(Boolean)
+    const users = snapshot.docs.map((doc) => toPublicProfile(sanitizeUserRecord(doc.data()))).filter(Boolean)
     const lastDoc = snapshot.docs[snapshot.docs.length - 1]
     return {
         users,
@@ -881,7 +451,7 @@ async function getLeaderboard(sortBy = 'elo', limit = 25, cursorValue = null) {
 
         const allEntries = []
         for (const doc of usersSnapshot.docs) {
-            const user = sanitizeUserRecord(doc.data())
+            const user = toPublicProfile(sanitizeUserRecord(doc.data()))
             if (!user) continue
             const stats = statsMap.get(user.uid) || {}
             allEntries.push({
@@ -906,7 +476,7 @@ async function getLeaderboard(sortBy = 'elo', limit = 25, cursorValue = null) {
     const usersSnapshot = await usersRef.get()
     const allEntries = []
     for (const doc of usersSnapshot.docs) {
-        const user = sanitizeUserRecord(doc.data())
+        const user = toPublicProfile(sanitizeUserRecord(doc.data()))
         if (!user) continue
         allEntries.push({
             user,
@@ -923,21 +493,6 @@ async function getLeaderboard(sortBy = 'elo', limit = 25, cursorValue = null) {
     }
 }
 
-
-// set elo
-async function setUserElo(uid, newElo) {
-    if (!uid) return
-
-    const querySnapshot = await usersRef.where('uid', '==', uid).get()
-
-    if (!querySnapshot.empty) {
-        const userDoc = querySnapshot.docs[0]
-        await userDoc.ref.update({ accountElo: newElo })
-        return true
-    } else {
-        return false
-    }
-}
 
 async function getUserMatches(uid, limit = 10, lastMatchId = null, firstMatchId = null) {
     if (!uid) return null
@@ -982,14 +537,12 @@ module.exports = {
     getGlobalSet,
     getGlobalStats,
     getPlayerStats,
-    uploadMatchData,
-    getUserName,
-    getUserElo,
     getCustomToken,
     getUserAccountByAuth,
     getUserData,
+    toPublicProfile,
     getAllTitles,
-    updateUserData,
+    updateUserLocation,
     createAccount,
     removeLoggedInUser,
     fetchLoggedInUser,

@@ -4,24 +4,42 @@ import { randomUUID } from 'crypto';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import { connectedUsers, lobbyMeta, lobbies, userLobby, activeMatches, userSubscriptions, rankQueue, tournamentSubscriptions } from './state';
-import { ConnectedUser, MessageContext, SignalMessage, SocketUser } from './types';
+import { AugmentedWebSocket, ConnectedUser, MessageContext, SignalMessage, SocketUser } from './types';
 import {
     broadcastKillPeer,
     broadcastLobbyCounts,
     broadcastUserList,
+    broadcastUserListForUser,
     broadcastUserMessage,
+    canEnterLobby,
     cancelLobbyTimeout,
-    disconnectUserFromUsers,
     ensureLobby,
+    joinedClients,
     removeUserFromAllLobbies,
     removeUserFromLobby,
+    restoreLobbyPassword,
     subscribeUserToLobby,
     syncUserToLobby,
+    toPublicUser,
 } from './services/lobby';
-import { DEFAULT_LOBBY_ID } from './config';
+import { DEFAULT_LOBBY_ID, GUEST_TICKET_TTL_MS, JOIN_REFUSED_CLOSE_CODE } from './config';
 import { handleEstimatePing, populateGeoForUser } from './services/ping';
+import { verifyLogin } from './services/auth';
+import { fetchProfile, PLACEHOLDER_PROFILE, retryProfile } from './services/profile';
+import { getPlayer, Guest, isGuest, removeGuest, setPlayerMatch } from './services/guests';
+import { cancelCodesFor, handleCodeMessage, isCodeMessage } from './services/match-codes';
+import {
+    acceptChallenge,
+    clearChallengesBetween,
+    clearChallengesFor,
+    consumeAcceptedChallenge,
+    recordChallenge,
+} from './services/challenges';
 
 const serverInfo = require('../../keys/server');
+const { createMatchTicket, requireMatchSecret } = require('../shared/match-ticket');
+
+const MATCH_SECRET = requireMatchSecret(serverInfo);
 const HOLEPUNCH_PORT = Number(serverInfo.PUNCH_PORT ?? 33334);
 const HOLEPUNCH_HOST = serverInfo.COTURN_IP ?? '127.0.0.1';
 const holePunchSocket = dgram.createSocket('udp4');
@@ -70,25 +88,10 @@ setInterval(() => {
     for (const [matchId, match] of activeMatches.entries()) {
         if (now - match.startedAt > ACTIVE_MATCH_TTL_MS) {
             activeMatches.delete(matchId);
-            match.players.forEach(p => {
-                const user = connectedUsers.get(p.uid);
-                if (user) connectedUsers.set(p.uid, { ...user, currentMatchId: undefined });
-            });
+            match.players.forEach(p => setPlayerMatch(p.uid, undefined));
         }
     }
 }, 60_000).unref();
-
-function broadcastUserListForUser(uid: string) {
-    const lobbiesToBroadcast = new Set<string>();
-    for (const [lobbyId, lobby] of lobbies.entries()) {
-        if (lobby.has(uid)) lobbiesToBroadcast.add(lobbyId);
-    }
-    if (lobbiesToBroadcast.size === 0) {
-        broadcastUserList(userLobby.get(uid) ?? DEFAULT_LOBBY_ID);
-        return;
-    }
-    for (const lobbyId of lobbiesToBroadcast) broadcastUserList(lobbyId);
-}
 
 const getPairKey = (a: string, b: string) => [a, b].sort().join('::');
 const getDirectionalKey = (challengerId: string, opponentId: string) => `${challengerId}->${opponentId}`;
@@ -99,7 +102,7 @@ function getUserRpsElo(uid: string) {
 }
 
 function sanitizeUsers() {
-    return [...connectedUsers.values()].map(({ ws, ...user }) => user);
+    return [...connectedUsers.values()].map(toPublicUser);
 }
 
 function sendToUser(uid: string, payload: unknown) {
@@ -112,31 +115,31 @@ function sendToUser(uid: string, payload: unknown) {
 // Actual tournament state lives in Firestore, written only via the Express
 // /tournament/* routes; this just tells other viewers of the same tournament
 // to go refetch it.
-function handleTournamentSubscribe(message: Extract<SignalMessage, { type: 'tournament-subscribe' }>) {
-    if (!message.tournamentId || !message.uid) return;
+function handleTournamentSubscribe(uid: string, message: Extract<SignalMessage, { type: 'tournament-subscribe' }>) {
+    if (!message.tournamentId) return;
     let subs = tournamentSubscriptions.get(message.tournamentId);
     if (!subs) {
         subs = new Set<string>();
         tournamentSubscriptions.set(message.tournamentId, subs);
     }
-    subs.add(message.uid);
+    subs.add(uid);
 }
 
-function handleTournamentUnsubscribe(message: Extract<SignalMessage, { type: 'tournament-unsubscribe' }>) {
-    if (!message.tournamentId || !message.uid) return;
+function handleTournamentUnsubscribe(uid: string, message: Extract<SignalMessage, { type: 'tournament-unsubscribe' }>) {
+    if (!message.tournamentId) return;
     const subs = tournamentSubscriptions.get(message.tournamentId);
     if (!subs) return;
-    subs.delete(message.uid);
+    subs.delete(uid);
     if (subs.size === 0) tournamentSubscriptions.delete(message.tournamentId);
 }
 
-function handleTournamentChanged(message: Extract<SignalMessage, { type: 'tournament-changed' }>) {
-    if (!message.tournamentId || !message.uid) return;
+function handleTournamentChanged(uid: string, message: Extract<SignalMessage, { type: 'tournament-changed' }>) {
+    if (!message.tournamentId) return;
     const subs = tournamentSubscriptions.get(message.tournamentId);
     if (!subs) return;
-    for (const uid of subs) {
-        if (uid === message.uid) continue; // the sender already has the fresh state locally
-        sendToUser(uid, { type: 'tournament-changed', tournamentId: message.tournamentId });
+    for (const viewerUid of subs) {
+        if (viewerUid === uid) continue; // the sender already has the fresh state locally
+        sendToUser(viewerUid, { type: 'tournament-changed', tournamentId: message.tournamentId });
     }
 }
 
@@ -157,7 +160,8 @@ type SerializedMatch = {
 };
 
 function buildMatchListPayload(): { type: 'match-list'; matches: SerializedMatch[] } {
-    const matches = [...activeMatches.values()].map((match) => ({
+    const listed = [...activeMatches.values()].filter((match) => !match.players.some((player) => isGuest(player.uid)));
+    const matches = listed.map((match) => ({
         ...match,
         players: match.players.map((player) => {
             const source = connectedUsers.get(player.uid);
@@ -187,14 +191,15 @@ function sendMatchListSnapshot(ws: WebSocket | undefined) {
 
 function broadcastMatchListSnapshot(wss: WebSocketServer) {
     const payload = JSON.stringify(buildMatchListPayload());
-    wss.clients.forEach((client) => {
+    joinedClients(wss).forEach((client) => {
         if (client.readyState === WebSocket.OPEN) {
             client.send(payload);
         }
     });
 }
 
-function buildMatchPlayerEntry(user: ConnectedUser, playerSlot: 0 | 1) {
+function buildMatchPlayerEntry(player: ConnectedUser | Guest, playerSlot: 0 | 1) {
+    const user = player as ConnectedUser;
     return {
         uid: user.uid,
         playerSlot,
@@ -206,15 +211,12 @@ function buildMatchPlayerEntry(user: ConnectedUser, playerSlot: 0 | 1) {
     };
 }
 
-function notifyHolePunchKill(uid: string, peerUid?: string) {
-    if (!uid || !peerUid) return;
-    const payload = Buffer.from(
-        JSON.stringify({
-            uid,
-            peerUid,
-            kill: true,
-        })
-    );
+function issueTicket(matchId: string, uid: string, peerUid: string, slot: 0 | 1, ranked: boolean, ttlMs?: number): string {
+    return createMatchTicket({ matchId, uid, peerUid, slot, ranked }, MATCH_SECRET, undefined, ttlMs);
+}
+
+function notifyHolePunchKill(ticket: string) {
+    const payload = Buffer.from(JSON.stringify({ ticket, kill: true }));
 
     holePunchSocket.send(payload, HOLEPUNCH_PORT, HOLEPUNCH_HOST, (err) => {
         if (err) {
@@ -223,14 +225,58 @@ function notifyHolePunchKill(uid: string, peerUid?: string) {
     });
 }
 
+const MAX_CLIENT_PINGS = 500;
+const CLIENT_STATE_KEYS = ['isRankQueued', 'isAfk'];
+
+/** The few things only the app knows. Everything else about a player comes from their saved profile. */
+function clientFields(user: SocketUser | undefined): Partial<ConnectedUser> {
+    const pings = Array.isArray(user?.lastKnownPings) ? user.lastKnownPings : [];
+    return {
+        stability: user?.stability === true,
+        mutedUsers: Array.isArray(user?.mutedUsers) ? user.mutedUsers.filter((muted) => typeof muted === 'string') : [],
+        lastKnownPings: pings
+            .filter((entry) => typeof entry?.id === 'string' && ['number', 'string'].includes(typeof entry.ping))
+            .slice(0, MAX_CLIENT_PINGS)
+            .map(({ id, ping, isUnstable }) => ({ id, ping, isUnstable: isUnstable === true })),
+    };
+}
+
+/** Ends everything that belongs to a single connection: ranked queue, challenges and any active match. */
+export function endPlayerSession(uid: string, wss: WebSocketServer, reason: string) {
+    leaveRankedQueue(uid);
+    clearChallengesFor(uid);
+    cancelCodesFor(uid);
+    forceCloseMatchForUser(uid, wss, reason);
+}
+
+export function endGuestSession(ws: AugmentedWebSocket, wss: WebSocketServer, reason: string) {
+    if (!ws.guestUid) return;
+    cancelCodesFor(ws.guestUid);
+    forceCloseMatchForUser(ws.guestUid, wss, reason);
+    removeGuest(ws);
+}
+
 export async function handleMessage(ctx: MessageContext, message: SignalMessage) {
+    if (message.type === 'join') {
+        await handleJoin(ctx, message);
+        return;
+    }
+
+    if (isCodeMessage(message)) {
+        handleCodeMessage(ctx, message, (hostUid, joinerUid, gameName) =>
+            startCodeMatch(hostUid, joinerUid, gameName, ctx.wss)
+        );
+        return;
+    }
+    if (ctx.ws.guestUid && message.type === 'matchEnd') {
+        forceCloseMatchForUser(ctx.ws.guestUid, ctx.wss, 'match-end-event');
+        return;
+    }
+
+    const uid = ctx.ws.uid;
+    if (!uid) return;
+
     switch (message.type) {
-        case 'join':
-            await handleJoin(ctx, message.user, message.lobbyId, message.pass);
-            break;
-        case 'updateProfile':
-            handleUpdateProfile(ctx, message.user);
-            break;
         case 'updateSocketState':
             await handleUpdateSocketState(ctx, message.data);
             break;
@@ -247,29 +293,18 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
             handleSpectateRequest(ctx, message);
             break;
         case 'userDisconnect': {
-            const disconnectedUid = message.userUID ?? ctx.ws.uid;
-            rankQueue.delete(disconnectedUid ?? '');
-            for (const [matchId, pending] of pendingRankMatches.entries()) {
-                if (pending.uidA === disconnectedUid || pending.uidB === disconnectedUid) {
-                    clearTimeout(pending.timeout);
-                    pendingRankMatches.delete(matchId);
-                    const otherUid = pending.uidA === disconnectedUid ? pending.uidB : pending.uidA;
-                    sendToUser(otherUid, { type: 'rank-queue-cancelled', matchId, reason: 'opponent-disconnected' });
-                }
-            }
-            broadcastKillPeer(disconnectedUid, ctx.wss);
-            forceCloseMatchForUser(disconnectedUid, ctx.wss, 'user-disconnected');
+            broadcastKillPeer(uid, ctx.wss);
+            endPlayerSession(uid, ctx.wss, 'user-disconnected');
             for (const subs of tournamentSubscriptions.values()) {
-                subs.delete(disconnectedUid ?? '');
+                subs.delete(uid);
             }
             break;
         }
         case 'sendMessage':
-            await handleSendMessage(message.sender, message.message, message.messageId);
+            await handleSendMessage(uid, message.sender?.lobbyId, message.message, message.messageId);
             break;
         case 'matchEnd':
-            disconnectUserFromUsers(message.userUID, ctx.wss);
-            forceCloseMatchForUser(message.userUID ?? ctx.ws.uid, ctx.wss, 'match-end-event');
+            forceCloseMatchForUser(uid, ctx.wss, 'match-end-event');
             break;
         case 'webrtc-ping-offer':
         case 'webrtc-ping-answer':
@@ -284,16 +319,16 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
             forwardWebRtc(ctx, message);
             break;
         case 'estimate-ping-users':
-            await handleEstimatePing(ctx, message.data);
+            await handleEstimatePing(ctx, uid, message.data);
             break;
         case 'mini-game-challenge':
-            await handleMiniGameChallenge(message);
+            await handleMiniGameChallenge(uid, message);
             break;
         case 'mini-game-choice':
-            await handleMiniGameChoice(message);
+            await handleMiniGameChoice(uid, message);
             break;
         case 'mini-game-decline':
-            await handleMiniGameDecline(message);
+            await handleMiniGameDecline(uid, message);
             break;
         case 'mini-game-accept':
             await handleMiniGameAccept(ctx, message);
@@ -320,51 +355,80 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
             handleRankQueueDecline(ctx, message);
             break;
         case 'tournament-subscribe':
-            handleTournamentSubscribe(message);
+            handleTournamentSubscribe(uid, message);
             break;
         case 'tournament-unsubscribe':
-            handleTournamentUnsubscribe(message);
+            handleTournamentUnsubscribe(uid, message);
             break;
         case 'tournament-changed':
-            handleTournamentChanged(message);
+            handleTournamentChanged(uid, message);
             break;
         default:
             ctx.logger.warn('Unhandled message type', message);
     }
 }
 
-async function handleJoin(ctx: MessageContext, user: ConnectedUser['ws'] extends never ? never : any, preferredLobbyId?: string, pass?: string) {
-    ctx.ws.uid = user.uid;
+async function handleJoin(ctx: MessageContext, message: Extract<SignalMessage, { type: 'join' }>) {
+    const { idToken, lobbyId: preferredLobbyId, pass } = message;
+    const uid = await verifyLogin(idToken);
+    if (ctx.ws.readyState !== WebSocket.OPEN) return;
+    if (!uid || (ctx.ws.uid && ctx.ws.uid !== uid)) {
+        ctx.ws.send(JSON.stringify({ type: 'join-refused' }));
+        ctx.ws.close(JOIN_REFUSED_CLOSE_CODE, 'login required');
+        return;
+    }
+
+    const profile = await fetchProfile(uid);
+    if (ctx.ws.readyState !== WebSocket.OPEN) return;
+
+    endGuestSession(ctx.ws, ctx.wss, 'logged-in');
+    ctx.ws.uid = uid;
     ctx.ws.isAlive = true;
 
     const now = Date.now();
-    const existing = connectedUsers.get(user.uid);
+    const replaced = connectedUsers.get(uid);
+    if (replaced && replaced.ws !== ctx.ws) {
+        endPlayerSession(uid, ctx.wss, 'session-replaced');
+        removeUserFromAllLobbies(uid, ctx.wss);
+    }
+    const existing = connectedUsers.get(uid);
 
     // If this UID was in the ranked queue from a previous session, remove it so
     // the reconnecting client starts fresh and doesn't get matched silently.
-    if (existing && rankQueue.has(user.uid)) {
-        rankQueue.delete(user.uid);
+    if (existing && rankQueue.has(uid)) {
+        rankQueue.delete(uid);
     }
 
+    const requestedLobbyId = preferredLobbyId ?? message.user?.lobbyId ?? DEFAULT_LOBBY_ID;
+    const isAllowed = canEnterLobby(requestedLobbyId, pass);
+    const lobbyId = isAllowed ? requestedLobbyId : DEFAULT_LOBBY_ID;
+
     const connectedUser: ConnectedUser = {
+        ...PLACEHOLDER_PROFILE,
         ...existing,
-        ...user,
+        ...clientFields(message.user),
+        ...profile,
+        uid,
+        lobbyId,
         ws: ctx.ws,
         joinedAt: existing?.joinedAt ?? now,
         lastHeartbeat: now,
         isRankQueued: false,
     };
 
-    connectedUsers.set(user.uid, connectedUser);
+    connectedUsers.set(uid, connectedUser);
+    if (!profile) retryProfile(uid);
 
-    const lobbyId = preferredLobbyId ?? user.lobbyId ?? DEFAULT_LOBBY_ID;
-    ensureLobby(lobbyId);
-
-    if (pass && !lobbyMeta.has(lobbyId)) {
-        lobbyMeta.set(lobbyId, { pass, isPrivate: true, ownerUid: user.uid, gameName: undefined });
+    if (!isAllowed) {
+        ctx.ws.send(JSON.stringify({ type: 'error', message: 'Invalid password for lobby' }));
+        ctx.ws.send(JSON.stringify({ type: 'lobby-closed', lobbyId: requestedLobbyId }));
     }
 
-    syncUserToLobby(user.uid, lobbyId);
+    restoreLobbyPassword(lobbyId, pass, uid);
+    cancelLobbyTimeout(lobbyId);
+    ensureLobby(lobbyId);
+
+    syncUserToLobby(uid, lobbyId);
     broadcastUserList(lobbyId);
     broadcastLobbyCounts(ctx.wss);
 
@@ -376,30 +440,9 @@ async function handleJoin(ctx: MessageContext, user: ConnectedUser['ws'] extends
     );
 
     sendMatchListSnapshot(ctx.ws);
-    void populateGeoForUser(ctx, connectedUser);
-}
-
-function handleUpdateProfile(ctx: MessageContext, user: SocketUser) {
-    if (!user?.uid) return;
-    if (!ctx.ws.uid || user.uid !== ctx.ws.uid) return;
-    const existing = connectedUsers.get(user.uid);
-    if (!existing) return;
-
-    const updatedUser: ConnectedUser = {
-        ...existing,
-        ...user,
-        ws: existing.ws,
-        joinedAt: existing.joinedAt,
-        lastHeartbeat: existing.lastHeartbeat,
-    };
-
-    connectedUsers.set(user.uid, updatedUser);
-
-    for (const [lobbyId, lobby] of lobbies.entries()) {
-        if (lobby.has(user.uid)) lobby.set(user.uid, { ...updatedUser });
-    }
-
-    broadcastUserListForUser(user.uid);
+    populateGeoForUser(ctx, connectedUser).catch((error) => {
+        ctx.logger.error('Failed to look up user location:', error);
+    });
 }
 
 async function handleUpdateSocketState(
@@ -408,6 +451,11 @@ async function handleUpdateSocketState(
 ) {
     if (!ctx.ws.uid || data.uid !== ctx.ws.uid) {
         ctx.logger.warn(`Rejected updateSocketState for UID ${data.uid}: does not match authenticated socket`);
+        return;
+    }
+
+    if (!CLIENT_STATE_KEYS.includes(data.stateToUpdate?.key)) {
+        ctx.logger.warn(`Rejected updateSocketState from ${data.uid}: unknown key ${data.stateToUpdate?.key}`);
         return;
     }
 
@@ -421,6 +469,10 @@ async function handleUpdateSocketState(
     if (data.stateToUpdate.key === 'isRankQueued') {
         const isQueue = data.stateToUpdate.value === true;
         if (isQueue && userToUpdate.currentMatchId) return;
+        if (isQueue && !userToUpdate.profileLoaded) {
+            sendToUser(data.uid, { type: 'rank-queue-cancelled', reason: 'profile-unavailable' });
+            return;
+        }
         if (isQueue) {
             rankQueue.set(data.uid, {
                 uid: data.uid,
@@ -437,30 +489,9 @@ async function handleUpdateSocketState(
         }
     }
 
-    let updatedUserProps: Record<string, unknown>;
-
-    if (data.stateToUpdate.key === 'winStreak') {
-        const rawValue = data.stateToUpdate.value as number | string | undefined;
-        const nextValue =
-            typeof rawValue === 'number'
-                ? rawValue
-                : typeof rawValue === 'string'
-                    ? Number(rawValue)
-                    : 0;
-        const safeValue = Number.isFinite(nextValue) ? Math.max(0, nextValue) : 0;
-        updatedUserProps = {
-            winStreak: safeValue,
-        };
-    } else {
-        updatedUserProps = {
-            [data.stateToUpdate.key]: data.stateToUpdate.value,
-        };
-    }
-
     const updatedUser: ConnectedUser = {
         ...userToUpdate,
-        ...updatedUserProps,
-        ws: userToUpdate.ws,
+        [data.stateToUpdate.key]: data.stateToUpdate.value === true,
     };
 
     connectedUsers.set(data.uid, updatedUser);
@@ -475,33 +506,17 @@ async function handleUpdateSocketState(
         if (lobby?.has(data.uid)) lobby.set(data.uid, { ...updatedUser });
     }
 
-    syncUserToLobby(data.uid, data.lobbyId);
+    if (lobbies.get(data.lobbyId)?.has(data.uid)) syncUserToLobby(data.uid, data.lobbyId);
     broadcastUserListForUser(data.uid);
-
-    try {
-        await axios.post(
-            `http://${serverInfo.COTURN_IP}:${serverInfo.API_PORT}/update-user-data-socket`,
-            {
-                userData: updatedUserProps,
-                uid: data.uid,
-            },
-            {
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${serverInfo.SERVER_SECRET}`,
-                },
-            }
-        );
-    } catch (err) {
-        ctx.logger.error('Failed to update user from socket server:', err);
-    }
 }
 
 async function handleCreateLobby(
     ctx: MessageContext,
     message: Extract<SignalMessage, { type: 'createLobby' }>
 ) {
-    const { lobbyId, pass, user, isPrivate, gameName } = message;
+    const { lobbyId, pass, gameName } = message;
+    const uid = ctx.ws.uid;
+    if (!uid || !connectedUsers.has(uid)) return;
 
     if (lobbies.has(lobbyId)) {
         ctx.ws.send(JSON.stringify({ type: 'error', message: 'Lobby already exists' }));
@@ -510,19 +525,10 @@ async function handleCreateLobby(
 
     cancelLobbyTimeout(lobbyId);
 
-    // Ensure the user record is up-to-date before subscribing
-    const existing = connectedUsers.get(user.uid);
-    if (existing) {
-        connectedUsers.set(user.uid, { ...existing, ws: ctx.ws });
-    } else {
-        const fresh = { ...user, ws: ctx.ws, joinedAt: Date.now(), lastHeartbeat: Date.now() } as ConnectedUser;
-        connectedUsers.set(user.uid, fresh);
-    }
-
-    lobbyMeta.set(lobbyId, { pass, isPrivate: !!pass, ownerUid: user.uid, gameName: gameName || undefined });
+    lobbyMeta.set(lobbyId, { pass, isPrivate: !!pass, ownerUid: uid, gameName: gameName || undefined });
 
     // Add as a new subscription — don't remove from existing lobbies
-    subscribeUserToLobby(user.uid, lobbyId);
+    subscribeUserToLobby(uid, lobbyId);
 
     broadcastUserList(lobbyId);
     // isSubscription: true so the client adds a tab rather than replacing all
@@ -534,42 +540,24 @@ async function handleChangeLobby(
     ctx: MessageContext,
     message: Extract<SignalMessage, { type: 'changeLobby' }>
 ) {
-    const { newLobbyId, pass, user } = message;
-    if (!user) return;
+    const { newLobbyId, pass } = message;
+    const uid = ctx.ws.uid;
+    const connectedUser = uid ? connectedUsers.get(uid) : undefined;
+    if (!uid || !connectedUser) return;
 
-    const meta = lobbyMeta.get(newLobbyId);
-    if (meta?.pass && meta.pass !== (pass ?? '')) {
+    if (!canEnterLobby(newLobbyId, pass)) {
         ctx.ws.send(JSON.stringify({ type: 'error', message: 'Invalid password for lobby' }));
         return;
     }
 
-    removeUserFromAllLobbies(user.uid, ctx.wss);
+    removeUserFromAllLobbies(uid, ctx.wss);
     cancelLobbyTimeout(newLobbyId);
 
     const lobby = ensureLobby(newLobbyId);
-    const connectedUser = connectedUsers.get(user.uid);
-    if (connectedUser) {
-        const updatedUser: ConnectedUser = {
-            ...connectedUser,
-            lobbyId: newLobbyId,
-        };
-
-        connectedUsers.set(user.uid, updatedUser);
-        lobby.set(user.uid, { ...updatedUser });
-    } else {
-        const hydratedUser: ConnectedUser = {
-            ...user,
-            ws: ctx.ws,
-            joinedAt: Date.now(),
-            lastHeartbeat: Date.now(),
-            lobbyId: newLobbyId,
-        } as ConnectedUser;
-
-        connectedUsers.set(user.uid, hydratedUser);
-        lobby.set(user.uid, { ...hydratedUser });
-    }
-
-    userLobby.set(user.uid, newLobbyId);
+    const updatedUser: ConnectedUser = { ...connectedUser, lobbyId: newLobbyId };
+    connectedUsers.set(uid, updatedUser);
+    lobby.set(uid, { ...updatedUser });
+    userLobby.set(uid, newLobbyId);
 
     broadcastUserList(newLobbyId);
     broadcastLobbyCounts(ctx.wss);
@@ -582,9 +570,22 @@ async function handleRequestMatch(
     ctx: MessageContext,
     message: Extract<SignalMessage, { type: 'request-match' }>
 ) {
-    const { challengerId, opponentId, requestedBy, lobbyId, gameName, preferredSlot } = message;
+    const { challengerId, opponentId, lobbyId, gameName, preferredSlot } = message;
+    const requestedBy = ctx.ws.uid;
 
-    if (!challengerId || !opponentId) {
+    if (!challengerId || !opponentId || (requestedBy !== challengerId && requestedBy !== opponentId)) {
+        return;
+    }
+
+    if (!consumeAcceptedChallenge(challengerId, opponentId)) {
+        ctx.ws.send(
+            JSON.stringify({
+                type: 'match-start-error',
+                challengerId,
+                opponentId,
+                reason: 'The challenge was not accepted.',
+            })
+        );
         return;
     }
 
@@ -627,6 +628,7 @@ async function handleRequestMatch(
         return;
     }
 
+    [challengerId, opponentId].forEach(cancelCodesFor);
     const matchId = randomUUID();
     const resolvedLobbyId =
         lobbyId ??
@@ -654,6 +656,7 @@ async function handleRequestMatch(
                 ...basePayload,
                 playerSlot,
                 opponentUid,
+                ticket: issueTicket(matchId, recipient.uid, opponentUid, playerSlot, false),
             })
         );
     };
@@ -731,12 +734,12 @@ function handleSpectateRequest(
     });
 }
 
-async function handleSendMessage(sender: SocketUser | undefined, message: string, messageId?: string) {
-    if (!sender?.uid || typeof message !== 'string') {
+async function handleSendMessage(uid: string, viewedLobbyId: unknown, message: string, messageId?: string) {
+    if (typeof message !== 'string') {
         return;
     }
 
-    const connectedSender = connectedUsers.get(sender.uid);
+    const connectedSender = connectedUsers.get(uid);
     if (!connectedSender) return;
 
     const trimmedMessage = message.trim();
@@ -744,7 +747,7 @@ async function handleSendMessage(sender: SocketUser | undefined, message: string
 
     // Prefer the lobby the client says they are actively viewing.
     // Validate that the sender is actually subscribed to it before trusting it.
-    const requestedLobbyId = typeof sender.lobbyId === 'string' ? sender.lobbyId.trim() : '';
+    const requestedLobbyId = typeof viewedLobbyId === 'string' ? viewedLobbyId.trim() : '';
     const senderSubs = userSubscriptions.get(connectedSender.uid);
     const lobbyId =
         requestedLobbyId &&
@@ -790,6 +793,10 @@ function forwardWebRtc(ctx: MessageContext, message: Extract<
 
     if (targetUser.ws.readyState !== WebSocket.OPEN) return;
 
+    if (message.type === 'webrtc-ping-offer') recordChallenge(message.from, message.to);
+    if (message.type === 'webrtc-ping-answer') acceptChallenge(message.to, message.from);
+    if (message.type === 'webrtc-ping-decline') clearChallengesBetween(message.from, message.to);
+
     targetUser.ws.send(JSON.stringify(message));
 }
 
@@ -799,10 +806,10 @@ const RPS_RULES: Record<MiniGameChoice, MiniGameChoice> = {
     scissors: 'paper',
 };
 
-async function handleMiniGameChallenge(message: Extract<SignalMessage, { type: 'mini-game-challenge' }>) {
-    const { challengerId, opponentId, gameType } = message;
+async function handleMiniGameChallenge(challengerId: string, message: Extract<SignalMessage, { type: 'mini-game-challenge' }>) {
+    const { opponentId, gameType } = message;
     if (gameType !== 'rps') return;
-    if (!challengerId || !opponentId || challengerId === opponentId) return;
+    if (!opponentId || challengerId === opponentId) return;
     const challenger = connectedUsers.get(challengerId);
     const opponent = connectedUsers.get(opponentId);
     if (!challenger || !opponent) return;
@@ -846,7 +853,7 @@ async function handleMiniGameChallenge(message: Extract<SignalMessage, { type: '
         }
     }
 
-    const id = message.sessionId || randomUUID();
+    const id = message.sessionId && !miniGameSessions.has(message.sessionId) ? message.sessionId : randomUUID();
     const expiresAt = now + RPS_INVITE_WINDOW_MS;
     const session: MiniGameSession = {
         id,
@@ -876,10 +883,10 @@ async function handleMiniGameChallenge(message: Extract<SignalMessage, { type: '
     sendToUser(opponentId, payload);
 }
 
-async function handleMiniGameChoice(message: Extract<SignalMessage, { type: 'mini-game-choice' }>) {
+async function handleMiniGameChoice(uid: string, message: Extract<SignalMessage, { type: 'mini-game-choice' }>) {
     const session = miniGameSessions.get(message.sessionId);
     if (!session) return;
-    if (![session.challengerId, session.opponentId].includes(message.playerId)) return;
+    if (![session.challengerId, session.opponentId].includes(uid)) return;
     if (session.phase !== 'active') {
         return;
     }
@@ -887,7 +894,7 @@ async function handleMiniGameChoice(message: Extract<SignalMessage, { type: 'min
         finalizeMiniGameSession(session.id, 'timeout');
         return;
     }
-    session.choices[message.playerId] = message.choice;
+    session.choices[uid] = message.choice;
     if (session.choices[session.challengerId] && session.choices[session.opponentId]) {
         finalizeMiniGameSession(session.id, 'complete');
     }
@@ -899,7 +906,7 @@ async function handleMiniGameAccept(
 ) {
     const session = miniGameSessions.get(message.sessionId);
     if (!session) return;
-    const requesterUid = ctx.ws.uid || message.playerId;
+    const requesterUid = ctx.ws.uid;
     if (!requesterUid || requesterUid !== session.opponentId) {
         return;
     }
@@ -931,10 +938,11 @@ async function handleMiniGameAccept(
     sendToUser(session.opponentId, payload);
 }
 
-async function handleMiniGameDecline(message: Extract<SignalMessage, { type: 'mini-game-decline' }>) {
+async function handleMiniGameDecline(uid: string, message: Extract<SignalMessage, { type: 'mini-game-decline' }>) {
     const session = miniGameSessions.get(message.sessionId);
     if (!session) return;
-    finalizeMiniGameSession(session.id, 'declined', message.playerId);
+    if (![session.challengerId, session.opponentId].includes(uid)) return;
+    finalizeMiniGameSession(session.id, 'declined', uid);
 }
 
 function evaluateRpsChoices(
@@ -1096,14 +1104,13 @@ async function handleMatchStatus(
     forceCloseMatchForUser(viewerId, ctx.wss, 'match-complete');
 }
 
-export function forceCloseMatchForUser(
+function forceCloseMatchForUser(
     uid: string | undefined,
     wss: WebSocketServer,
     reason?: string
 ) {
     if (!uid) return;
-    const user = connectedUsers.get(uid);
-    const matchId = user?.currentMatchId;
+    const matchId = getPlayer(uid)?.currentMatchId;
     if (!matchId) {
         return;
     }
@@ -1113,9 +1120,9 @@ export function forceCloseMatchForUser(
     const participants = match?.players ?? [{ uid, playerSlot: 0 as 0 | 1 }];
 
     participants.forEach((player) => {
-        const entry = connectedUsers.get(player.uid);
+        const entry = getPlayer(player.uid);
         if (entry) {
-            connectedUsers.set(player.uid, { ...entry, currentMatchId: undefined });
+            setPlayerMatch(player.uid, undefined);
             if (player.uid !== uid && entry.ws?.readyState === WebSocket.OPEN) {
                 entry.ws.send(
                     JSON.stringify({
@@ -1133,12 +1140,12 @@ export function forceCloseMatchForUser(
         participants.forEach((player) => {
             const opponent = participants.find((target) => target.uid !== player.uid);
             if (opponent) {
-                notifyHolePunchKill(player.uid, opponent.uid);
+                notifyHolePunchKill(issueTicket(matchId, player.uid, opponent.uid, player.playerSlot, false));
             }
         });
     }
 
-    participants.forEach((player) => broadcastUserListForUser(player.uid));
+    participants.filter((player) => !isGuest(player.uid)).forEach((player) => broadcastUserListForUser(player.uid));
     broadcastMatchListSnapshot(wss);
 }
 
@@ -1150,27 +1157,25 @@ async function handleSubscribeLobby(
     ctx: MessageContext,
     message: Extract<SignalMessage, { type: 'subscribeLobby' }>
 ) {
-    const { lobbyId, pass, user } = message;
-    if (!lobbyId?.trim() || !user?.uid) return;
+    const { lobbyId, pass } = message;
+    const uid = ctx.ws.uid;
+    if (!lobbyId?.trim() || !uid) return;
 
-    const subs = userSubscriptions.get(user.uid) ?? new Set<string>();
+    const subs = userSubscriptions.get(uid) ?? new Set<string>();
     if (subs.size >= MAX_LOBBY_SUBSCRIPTIONS) {
         ctx.ws.send(JSON.stringify({ type: 'error', message: `Max ${MAX_LOBBY_SUBSCRIPTIONS} lobbies allowed` }));
         return;
     }
 
-    const meta = lobbyMeta.get(lobbyId);
-    if (meta?.pass && meta.pass !== (pass ?? '')) {
+    if (!canEnterLobby(lobbyId, pass)) {
         ctx.ws.send(JSON.stringify({ type: 'error', message: 'Invalid password for lobby' }));
         return;
     }
 
-    if (pass && !meta) {
-        lobbyMeta.set(lobbyId, { pass, isPrivate: true, ownerUid: user.uid, gameName: undefined });
-    }
+    restoreLobbyPassword(lobbyId, pass, uid);
 
     cancelLobbyTimeout(lobbyId);
-    subscribeUserToLobby(user.uid, lobbyId);
+    subscribeUserToLobby(uid, lobbyId);
     broadcastUserList(lobbyId);
     broadcastLobbyCounts(ctx.wss);
 
@@ -1195,6 +1200,10 @@ function handleUpdateLobbyGame(
     if (!lobbyId?.trim()) return;
     const meta = lobbyMeta.get(lobbyId.trim());
     if (!meta) return;
+    if (meta.ownerUid !== ctx.ws.uid) {
+        ctx.ws.send(JSON.stringify({ type: 'error', message: 'Only the lobby owner can change its game' }));
+        return;
+    }
     lobbyMeta.set(lobbyId.trim(), { ...meta, gameName: gameName || undefined });
     broadcastLobbyCounts(ctx.wss);
 }
@@ -1293,6 +1302,17 @@ function tryRankMatch(_wss: WebSocketServer) {
     broadcastUserListForUser(bestB);
 }
 
+function leaveRankedQueue(uid: string) {
+    rankQueue.delete(uid);
+    for (const [matchId, pending] of pendingRankMatches.entries()) {
+        if (pending.uidA !== uid && pending.uidB !== uid) continue;
+        clearTimeout(pending.timeout);
+        pendingRankMatches.delete(matchId);
+        const otherUid = pending.uidA === uid ? pending.uidB : pending.uidA;
+        sendToUser(otherUid, { type: 'rank-queue-cancelled', matchId, reason: 'opponent-disconnected' });
+    }
+}
+
 function handleRankQueueAccept(ctx: MessageContext, message: Extract<SignalMessage, { type: 'rank-queue-accept' }>) {
     const { matchId, uid } = message;
     if (!ctx.ws.uid || uid !== ctx.ws.uid) return;
@@ -1332,6 +1352,7 @@ function startRankedMatch(uidA: string, uidB: string, wss: WebSocketServer, game
     if (!userA || !userB) return;
     if (userA.ws?.readyState !== WebSocket.OPEN || userB.ws?.readyState !== WebSocket.OPEN) return;
 
+    [uidA, uidB].forEach(cancelCodesFor);
     const resolvedMatchId = matchId ?? randomUUID();
     const resolvedGameName = gameName ?? null;
     const lobbyId = DEFAULT_LOBBY_ID;
@@ -1349,10 +1370,12 @@ function startRankedMatch(uidA: string, uidB: string, wss: WebSocketServer, game
     };
 
     if (userA.ws?.readyState === WebSocket.OPEN) {
-        userA.ws.send(JSON.stringify({ ...basePayload, playerSlot: 0, opponentUid: uidB }));
+        const ticket = issueTicket(resolvedMatchId, uidA, uidB, 0, true);
+        userA.ws.send(JSON.stringify({ ...basePayload, playerSlot: 0, opponentUid: uidB, ticket }));
     }
     if (userB.ws?.readyState === WebSocket.OPEN) {
-        userB.ws.send(JSON.stringify({ ...basePayload, playerSlot: 1, opponentUid: uidA }));
+        const ticket = issueTicket(resolvedMatchId, uidB, uidA, 1, true);
+        userB.ws.send(JSON.stringify({ ...basePayload, playerSlot: 1, opponentUid: uidA, ticket }));
     }
 
     activeMatches.set(resolvedMatchId, {
@@ -1371,5 +1394,51 @@ function startRankedMatch(uidA: string, uidB: string, wss: WebSocketServer, game
 
     broadcastUserListForUser(uidA);
     broadcastUserListForUser(uidB);
+    broadcastMatchListSnapshot(wss);
+}
+
+/** The player who made the code is player 1. Works for any mix of guests and logged-in players. */
+function startCodeMatch(hostUid: string, joinerUid: string, gameName: string, wss: WebSocketServer) {
+    const players = [getPlayer(hostUid)!, getPlayer(joinerUid)!];
+    const accounts = players.filter((player) => !isGuest(player.uid));
+    const hasGuest = accounts.length < players.length;
+    const matchId = randomUUID();
+
+    for (const { uid } of accounts) {
+        leaveRankedQueue(uid);
+        connectedUsers.set(uid, { ...connectedUsers.get(uid)!, isRankQueued: false });
+    }
+
+    players.forEach((player, index) => {
+        const slot = index as 0 | 1;
+        const opponentUid = players[1 - index].uid;
+        player.ws.send(
+            JSON.stringify({
+                type: 'match-start',
+                matchId,
+                lobbyId: DEFAULT_LOBBY_ID,
+                gameName,
+                serverHost: serverInfo.COTURN_IP,
+                serverPort: HOLEPUNCH_PORT,
+                requestedBy: 'match-code',
+                playerUid: player.uid,
+                opponentUid,
+                playerSlot: slot,
+                hasGuest,
+                ticket: issueTicket(matchId, player.uid, opponentUid, slot, false, hasGuest ? GUEST_TICKET_TTL_MS : undefined),
+            })
+        );
+        setPlayerMatch(player.uid, matchId);
+    });
+
+    activeMatches.set(matchId, {
+        id: matchId,
+        lobbyId: DEFAULT_LOBBY_ID,
+        startedAt: Date.now(),
+        gameName,
+        players: [buildMatchPlayerEntry(players[0], 0), buildMatchPlayerEntry(players[1], 1)],
+    });
+
+    accounts.forEach(({ uid }) => broadcastUserListForUser(uid));
     broadcastMatchListSnapshot(wss);
 }

@@ -3,21 +3,21 @@ import geoip from 'fast-geoip';
 import * as geolib from 'geolib';
 import { IncomingMessage } from 'http';
 
-import { connectedUsers } from '../state';
+import { connectedUsers, userLobby } from '../state';
 import { ConnectedUser, EstimatePingUsersPayload, MessageContext } from '../types';
 import { broadcastUserList, syncUserToLobby } from './lobby';
-import { DEFAULT_LOBBY_ID } from '../config';
+import { DEFAULT_LOBBY_ID, TRUST_PROXY } from '../config';
 
 const serverInfo = require('../../../keys/server');
 
 export function extractClientIp(req: IncomingMessage) {
-    const forwarded = req.headers['x-forwarded-for'];
+    const forwarded = TRUST_PROXY ? req.headers['x-forwarded-for'] : undefined;
     if (typeof forwarded === 'string' && forwarded.length > 0) {
-        return forwarded.split(',')[0].trim();
+        return forwarded.split(',').pop()!.trim();
     }
 
     const ip =
-        (req.headers['x-real-ip'] as string | undefined) ||
+        (TRUST_PROXY ? (req.headers['x-real-ip'] as string | undefined) : undefined) ||
         req.socket?.remoteAddress ||
         (req.connection as any)?.remoteAddress ||
         '';
@@ -67,15 +67,19 @@ export async function populateGeoForUser(ctx: MessageContext, user: ConnectedUse
         ctx.logger.error('Geo update failed:', error);
     }
 
+    const current = connectedUsers.get(user.uid);
+    if (!current || current.ws !== ctx.ws) return;
+
     const updatedUser = {
-        ...user,
+        ...current,
         ...geoData,
         lastHeartbeat: Date.now(),
     };
 
     connectedUsers.set(user.uid, updatedUser);
-    syncUserToLobby(user.uid, updatedUser.lobbyId ?? DEFAULT_LOBBY_ID);
-    broadcastUserList(updatedUser.lobbyId ?? DEFAULT_LOBBY_ID);
+    const lobbyId = userLobby.get(user.uid) ?? DEFAULT_LOBBY_ID;
+    syncUserToLobby(user.uid, lobbyId);
+    broadcastUserList(lobbyId);
 
     const peerPings = getPeerPingsForUser(updatedUser);
 
@@ -141,12 +145,12 @@ function getPeerPingsForUser(sourceUser: ConnectedUser) {
     return results;
 }
 
-export async function handleEstimatePing(ctx: MessageContext, data: EstimatePingUsersPayload) {
-    if (!data.userA || !data.userB) return;
+export async function handleEstimatePing(ctx: MessageContext, uid: string, data: EstimatePingUsersPayload, attempt = 1) {
+    if (!data?.userB) return;
 
     const userAResponse = await axios.post(
         `http://${serverInfo.COTURN_IP}:${serverInfo.API_PORT}/get-user-server`,
-        { userUID: data.userA.id },
+        { userUID: uid },
         {
             headers: {
                 'Content-Type': 'application/json',
@@ -159,10 +163,11 @@ export async function handleEstimatePing(ctx: MessageContext, data: EstimatePing
     const userB = connectedUsers.get(data.userB.id);
 
     if (!userA?.pingLat || !userB?.pingLat) {
-        const tries = (data.__tries ?? 0) + 1;
-        if (tries <= 5) {
+        if (attempt <= 5) {
             setTimeout(() => {
-                handleEstimatePing(ctx, { ...data, __tries: tries });
+                handleEstimatePing(ctx, uid, data, attempt + 1).catch((error) => {
+                    ctx.logger.error('Failed to retry ping estimate:', error.message);
+                });
             }, 250);
         }
         return;
@@ -194,7 +199,7 @@ export async function handleEstimatePing(ctx: MessageContext, data: EstimatePing
         userData: {
             lastKnownPings: updatedPings,
         },
-        uid: data.userA.id,
+        uid,
     };
 
     try {
@@ -213,7 +218,5 @@ export async function handleEstimatePing(ctx: MessageContext, data: EstimatePing
         return;
     }
 
-    if (ctx.ws.uid === data.userA.id) {
-        ctx.ws.send(JSON.stringify({ type: 'update-user-pinged', data: body.userData }));
-    }
+    ctx.ws.send(JSON.stringify({ type: 'update-user-pinged', data: body.userData }));
 }

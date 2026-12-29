@@ -230,6 +230,7 @@ async function listMatches(tournamentId) {
     const snapshot = await tournamentsRef.doc(tournamentId).collection('matches').get()
     return snapshot.docs.map((doc) => doc.data())
 }
+
 async function assignSlot(tournamentId, matchId, slotNum, uid, organizerUid) {
     const tournamentDocRef = tournamentsRef.doc(tournamentId)
     const tournament = await getTournament(tournamentId)
@@ -237,29 +238,23 @@ async function assignSlot(tournamentId, matchId, slotNum, uid, organizerUid) {
     if (tournament.status === 'cancelled') throw new Error('Cannot edit a cancelled tournament')
     if (slotNum !== 1 && slotNum !== 2) throw new Error('slotNum must be 1 or 2')
 
-    const matchRef = tournamentDocRef.collection('matches').doc(matchId)
-    const matchDoc = await matchRef.get()
-    if (!matchDoc.exists) throw new Error('Match not found')
-    const matchData = matchDoc.data()
-
-    if (matchData.bracketType !== 'winners' || matchData.round !== 1) {
-        throw new Error('Only winners-bracket round-1 slots can be reassigned')
-    }
-    if (matchData.status === 'reported' || matchData.status === 'bye') {
-        throw new Error('This match has already been played and can no longer be reassigned')
-    }
-
-    let slotData = { uid: null, userName: null, isBye: true }
+    let participant = null
     if (uid) {
         const registrations = await listRegistrations(tournamentId)
-        const registration = registrations.find((r) => r.uid === uid)
-        if (!registration) throw new Error('User not found')
-        slotData = { uid: registration.uid, userName: registration.userName, isBye: false }
+        participant = registrations.find((r) => r.uid === uid)
+        if (!participant) throw new Error('User not found')
     }
 
-    const field = slotNum === 1 ? 'slot1' : 'slot2'
-    await matchRef.update({ [field]: slotData })
-    return { updated: true }
+    const matchesRef = tournamentDocRef.collection('matches')
+    return db.runTransaction(async (tx) => {
+        const snapshot = await tx.get(matchesRef)
+        const existingMatches = snapshot.docs.map((doc) => doc.data())
+        if (!existingMatches.some((m) => m.id === matchId)) throw new Error('Match not found')
+
+        const { changed } = engine.assignSlot(existingMatches, matchId, slotNum, participant)
+        for (const match of changed) tx.set(matchesRef.doc(match.id), match)
+        return { updated: true }
+    })
 }
 
 async function setStatus(tournamentId, organizerUid, fromStatuses, toStatus, extraFields = {}) {

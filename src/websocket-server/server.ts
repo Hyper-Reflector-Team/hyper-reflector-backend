@@ -1,26 +1,27 @@
 import http from 'http';
-import axios from 'axios';
 import { WebSocketServer } from 'ws';
 import {
     HEARTBEAT_INTERVAL_MS,
     HEARTBEAT_TERMINATE_AFTER_MS,
+    MAX_MESSAGE_BYTES,
     SIGNAL_PORT,
-    DEFAULT_LOBBY_ID,
 } from './config';
-import { handleMessage, forceCloseMatchForUser } from './message-handler';
+import { refreshProfile } from './services/profile';
+import { handleMessage, endGuestSession, endPlayerSession } from './message-handler';
 import { connectedUsers, userLobby } from './state';
 import { AugmentedWebSocket, MessageContext, SignalMessage } from './types';
 import {
     removeUserFromAllLobbies,
     broadcastLobbyCounts,
-    broadcastUserList,
-    syncUserToLobby,
 } from './services/lobby';
 
 const serverInfo = require('../../keys/server');
+const { hasServerSecret, requireServerSecret } = require('../shared/server-secret');
+
+requireServerSecret(serverInfo);
 
 const server = http.createServer();
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
 
 function readRequestBody(req: http.IncomingMessage): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -31,56 +32,27 @@ function readRequestBody(req: http.IncomingMessage): Promise<string> {
     });
 }
 
-async function handleInternalWinStreakUpdate(req: http.IncomingMessage, res: http.ServerResponse) {
-    const authHeader = req.headers['authorization'];
-    const token = authHeader && authHeader.split(' ')[1];
-
-    if (token !== serverInfo.SERVER_SECRET) {
+async function handleProfileChanged(req: http.IncomingMessage, res: http.ServerResponse) {
+    if (!hasServerSecret(req, serverInfo)) {
         res.statusCode = 403;
         res.end('Forbidden');
         return;
     }
 
     try {
-        const rawBody = await readRequestBody(req);
-        const payload = rawBody ? JSON.parse(rawBody) : {};
-        const { uid, winStreak } = payload as { uid?: string; winStreak?: number };
-        if (!uid || typeof winStreak !== 'number') {
-            res.statusCode = 400;
-            res.end('Invalid payload');
-            return;
-        }
-
-        const user = connectedUsers.get(uid);
-        if (!user) {
-            res.statusCode = 200;
-            res.end(JSON.stringify({ updated: false }));
-            return;
-        }
-
-        const updatedUser = {
-            ...user,
-            winStreak,
-        };
-        connectedUsers.set(uid, updatedUser);
-
-        const lobbyId = userLobby.get(uid) ?? user.lobbyId ?? DEFAULT_LOBBY_ID;
-        syncUserToLobby(uid, lobbyId);
-        broadcastUserList(lobbyId);
-
-        res.statusCode = 200;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ updated: true }));
+        const { uid } = JSON.parse(await readRequestBody(req));
+        void refreshProfile(uid);
+        res.end('ok');
     } catch (error) {
-        console.error('Failed to process internal win streak update', error);
-        res.statusCode = 500;
-        res.end('Internal error');
+        console.error('Failed to process a profile change', error);
+        res.statusCode = 400;
+        res.end('Invalid payload');
     }
 }
 
 server.on('request', (req, res) => {
-    if (req.method === 'POST' && req.url === '/internal/win-streak') {
-        void handleInternalWinStreakUpdate(req, res);
+    if (req.method === 'POST' && req.url === '/internal/profile-changed') {
+        void handleProfileChanged(req, res);
         return;
     }
 
@@ -108,6 +80,10 @@ wss.on('connection', (ws, req) => {
         logger: console,
     };
 
+    ws.on('error', (error) => {
+        console.warn('Websocket connection error', augmented.uid ?? 'not joined', error.message);
+    });
+
     ws.on('pong', () => {
         augmented.isAlive = true;
         if (augmented.uid) {
@@ -118,6 +94,18 @@ wss.on('connection', (ws, req) => {
             }
         }
     });
+
+    const handle = async (payload: SignalMessage) => {
+        try {
+            await handleMessage(ctx, payload);
+        } catch (error) {
+            console.error('Failed to handle message', error);
+            ws.send(JSON.stringify({ type: 'error', message: 'Internal server error' }));
+        }
+    };
+
+    // Clients send lobby messages straight after joining, so those wait for the login check to finish
+    let joining = Promise.resolve();
 
     ws.on('message', async (raw) => {
         let payload: SignalMessage;
@@ -130,46 +118,27 @@ wss.on('connection', (ws, req) => {
             return;
         }
 
-        try {
-            await handleMessage(ctx, payload);
-        } catch (error) {
-            console.error('Failed to handle message', error);
-            ws.send(JSON.stringify({ type: 'error', message: 'Internal server error' }));
+        if (payload?.type === 'join') {
+            joining = joining.then(() => handle(payload));
+            return;
         }
+        await joining;
+        await handle(payload);
     });
 
     ws.on('close', () => {
+        endGuestSession(augmented, wss, 'connection-closed');
         if (!augmented.uid) return;
 
         const stored = connectedUsers.get(augmented.uid);
-        forceCloseMatchForUser(augmented.uid, wss, 'connection-closed');
+        if (stored && stored.ws !== augmented) return;
+
+        endPlayerSession(augmented.uid, wss, 'connection-closed');
         connectedUsers.delete(augmented.uid);
         userLobby.delete(augmented.uid);
 
         removeUserFromAllLobbies(augmented.uid, wss);
         broadcastLobbyCounts(wss);
-
-        if (stored?.email) {
-            axios
-                .post(
-                    `http://${serverInfo.COTURN_IP}:${serverInfo.API_PORT}/log-out-internal`,
-                    {
-                        idToken: stored.uid,
-                        userEmail: stored.email,
-                    },
-                    {
-                        headers: {
-                            'Content-Type': 'application/json',
-                        },
-                    }
-                )
-                .then(() => {
-                    console.log('User logout request completed.');
-                })
-                .catch((error) => {
-                    console.error('Error logging out user:', error.message);
-                });
-        }
     });
 });
 

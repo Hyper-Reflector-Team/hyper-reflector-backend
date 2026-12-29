@@ -121,7 +121,13 @@ const (
 
 	snapshotRequestTimeout = 5 * time.Second
 	maxHeaderSize          = 4096
-	maxSnapshotPayload     = 64 * 1024 * 1024 // sanity cap; real state blobs are far smaller
+
+	// A spectator legitimately stops reading for a minute or more while its ROM loads, so both of
+	// these are sized to ride that out (the queue holds over two minutes of frames at 60fps).
+	spectatorStallTimeout = 2 * time.Minute
+	spectatorQueueSize    = 8192
+
+	maxSnapshotPayload = 64 * 1024 * 1024 // sanity cap; real state blobs are far smaller
 )
 
 // ---------------------------------------------------------------------------
@@ -399,11 +405,8 @@ type tcpHeader struct {
 	Data string `json:"data,omitempty"`
 }
 
-// A persistent TCP connection this relay writes to, possibly from multiple goroutines: a
-// publisher's snapshot responses come from its own read loop, but the live frame feed (pushed by
-// the publisher, fanned out to every watcher) and new-watcher registration can all be happening
-// concurrently. send() serializes writes to a given connection and can be called from any
-// goroutine.
+// A publisher's persistent TCP connection. Every joining spectator sends it a snapshot request from
+// its own goroutine, so send() serializes those writes.
 type tcpWriter struct {
 	conn net.Conn
 	w    *bufio.Writer
@@ -419,15 +422,85 @@ func (t *tcpWriter) send(header tcpHeader, payload []byte) error {
 	return t.w.Flush()
 }
 
+type spectatorMessage struct {
+	header  tcpHeader
+	payload []byte
+}
+
+// A spectator's persistent TCP connection. Writes go through a queue drained by a goroutine of its
+// own, so the publisher's read loop never waits on a spectator that has stopped reading.
+type spectatorConn struct {
+	conn   net.Conn
+	mu     sync.Mutex
+	queue  chan spectatorMessage
+	closed bool
+}
+
+func newSpectatorConn(conn net.Conn) *spectatorConn {
+	s := &spectatorConn{conn: conn, queue: make(chan spectatorMessage, spectatorQueueSize)}
+	go s.writeLoop()
+	return s
+}
+
+func (s *spectatorConn) writeLoop() {
+	defer s.conn.Close()
+	w := bufio.NewWriter(s.conn)
+	for msg := range s.queue {
+		_ = s.conn.SetWriteDeadline(time.Now().Add(spectatorStallTimeout))
+		if err := writeFramed(w, msg.header, msg.payload); err != nil {
+			s.closeQueue()
+			return
+		}
+		if err := w.Flush(); err != nil {
+			s.closeQueue()
+			return
+		}
+	}
+}
+
+// Never blocks. Returns false once the spectator is gone or too far behind to catch up, in which
+// case its connection is closed.
+func (s *spectatorConn) enqueue(header tcpHeader, payload []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	select {
+	case s.queue <- spectatorMessage{header, payload}:
+		return true
+	default:
+		s.closed = true
+		close(s.queue)
+		s.conn.Close()
+		return false
+	}
+}
+
+func (s *spectatorConn) closeQueue() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		close(s.queue)
+	}
+}
+
+// Sends one last message after anything already queued, then closes the connection.
+func (s *spectatorConn) finish(header tcpHeader) {
+	s.enqueue(header, nil)
+	s.closeQueue()
+}
+
 type pendingSnapshot struct {
-	spec *tcpWriter
+	spec *spectatorConn
 	done chan struct{}
 }
 
 var (
 	tcpMu             sync.Mutex
-	matchPublisherTCP = make(map[string]*tcpWriter)          // matchId -> its publisher's persistent conn
-	matchWatchersTCP  = make(map[string]map[*tcpWriter]bool) // matchId -> set of connected spectators' persistent conns
+	matchPublisherTCP = make(map[string]*tcpWriter)              // matchId -> its publisher's persistent conn
+	matchWatchersTCP  = make(map[string]map[*spectatorConn]bool) // matchId -> set of connected spectators' persistent conns
 	pendingByRequest  = make(map[string]*pendingSnapshot)
 
 	// Debug aid: logs only the first successfully-relayed frame per match, so "frames are
@@ -602,9 +675,13 @@ func handlePublisherConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 
 	defer func() {
 		tcpMu.Lock()
-		if matchPublisherTCP[matchId] == pc {
-			delete(matchPublisherTCP, matchId)
+		if matchPublisherTCP[matchId] != pc {
+			// A newer publisher session has taken over this match and its watchers.
+			tcpMu.Unlock()
+			conn.Close()
+			return
 		}
+		delete(matchPublisherTCP, matchId)
 		// The live feed ends with the publisher -- tell this match's watchers and drop them
 		// rather than leaving their connections open with nothing left to stream.
 		watchers := matchWatchersTCP[matchId]
@@ -613,8 +690,7 @@ func handlePublisherConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 		delete(recentFramesByMatch, matchId)
 		tcpMu.Unlock()
 		for w := range watchers {
-			_ = w.send(tcpHeader{Cmd: "publisher-disconnected"}, nil)
-			w.conn.Close()
+			w.finish(tcpHeader{Cmd: "publisher-disconnected"})
 		}
 		conn.Close()
 	}()
@@ -666,12 +742,12 @@ func handlePublisherConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 				finalLiveFrame = entry.frame
 			}
 			if matchWatchersTCP[matchId] == nil {
-				matchWatchersTCP[matchId] = make(map[*tcpWriter]bool)
+				matchWatchersTCP[matchId] = make(map[*spectatorConn]bool)
 			}
 			matchWatchersTCP[matchId][pending.spec] = true
 			tcpMu.Unlock()
 
-			_ = pending.spec.send(tcpHeader{
+			pending.spec.enqueue(tcpHeader{
 				Cmd:         "snapshot-response",
 				Frame:       header.Frame,
 				LiveFrame:   finalLiveFrame,
@@ -691,7 +767,7 @@ func handlePublisherConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 			// connection -- delivery here is exactly as reliable as this connection itself, so
 			// unlike the old UDP feed, no redundancy or gap-recovery is needed on either end.
 			tcpMu.Lock()
-			var targets []*tcpWriter
+			var targets []*spectatorConn
 			for w := range matchWatchersTCP[matchId] {
 				targets = append(targets, w)
 			}
@@ -715,10 +791,9 @@ func handlePublisherConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 
 			out := tcpHeader{Cmd: "frame", Frame: header.Frame, Data: header.Data}
 			for _, w := range targets {
-				if err := w.send(out, nil); err != nil {
-					// A slow/dead watcher shouldn't block or drop frames for everyone else --
-					// just deregister it; its own read loop in handleSpectatorConn notices the
-					// connection is dead and closes it there.
+				if !w.enqueue(out, nil) {
+					// Its own read loop in handleSpectatorConn notices the closed connection and
+					// finishes the cleanup.
 					tcpMu.Lock()
 					delete(matchWatchersTCP[matchId], w)
 					tcpMu.Unlock()
@@ -732,15 +807,14 @@ func handlePublisherConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 }
 
 func handleSpectatorConn(conn net.Conn, reader *bufio.Reader, matchId string) {
-	sw := &tcpWriter{conn: conn, w: bufio.NewWriter(conn)}
+	sw := newSpectatorConn(conn)
 	ip := remoteIP(conn)
 
 	ipConnMu.Lock()
 	if spectatorConnsByIP[ip] >= maxSpectatorConnsPerIP {
 		ipConnMu.Unlock()
 		log.Printf("spectate-relay: rejecting spectator from %s -- already at the %d-connection limit\n", ip, maxSpectatorConnsPerIP)
-		_ = sw.send(tcpHeader{Cmd: "error", Reason: "too many spectator connections from this address"}, nil)
-		conn.Close()
+		sw.finish(tcpHeader{Cmd: "error", Reason: "too many spectator connections from this address"})
 		return
 	}
 	spectatorConnsByIP[ip]++
@@ -759,8 +833,7 @@ func handleSpectatorConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 	}()
 
 	if matchId == "" {
-		_ = sw.send(tcpHeader{Cmd: "error", Reason: "missing matchId"}, nil)
-		conn.Close()
+		sw.finish(tcpHeader{Cmd: "error", Reason: "missing matchId"})
 		return
 	}
 
@@ -769,8 +842,7 @@ func handleSpectatorConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 	tcpMu.Unlock()
 
 	if !ok {
-		_ = sw.send(tcpHeader{Cmd: "error", Reason: "no publisher for match"}, nil)
-		conn.Close()
+		sw.finish(tcpHeader{Cmd: "error", Reason: "no publisher for match"})
 		return
 	}
 
@@ -785,8 +857,7 @@ func handleSpectatorConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 		tcpMu.Lock()
 		delete(pendingByRequest, requestId)
 		tcpMu.Unlock()
-		_ = sw.send(tcpHeader{Cmd: "error", Reason: "publisher unreachable"}, nil)
-		conn.Close()
+		sw.finish(tcpHeader{Cmd: "error", Reason: "publisher unreachable"})
 		return
 	}
 
@@ -798,9 +869,9 @@ func handleSpectatorConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 	case <-time.After(snapshotRequestTimeout):
 		tcpMu.Lock()
 		delete(pendingByRequest, requestId)
+		delete(matchWatchersTCP[matchId], sw)
 		tcpMu.Unlock()
-		_ = sw.send(tcpHeader{Cmd: "error", Reason: "snapshot request timed out"}, nil)
-		conn.Close()
+		sw.finish(tcpHeader{Cmd: "error", Reason: "snapshot request timed out"})
 		return
 	}
 
@@ -811,6 +882,7 @@ func handleSpectatorConn(conn net.Conn, reader *bufio.Reader, matchId string) {
 		delete(matchWatchersTCP[matchId], sw)
 		tcpMu.Unlock()
 		broadcastSpectatorCount(matchId)
+		sw.closeQueue()
 		conn.Close()
 	}()
 

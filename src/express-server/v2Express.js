@@ -2,11 +2,16 @@ const express = require('express')
 const rateLimit = require('express-rate-limit')
 const app = express()
 const port = 8080 // 8888 for local
+const FIRESTORE_ALREADY_EXISTS = 6
 // firebase
 const { initializeApp, cert } = require('firebase-admin/app')
 const { getAuth } = require('firebase-admin/auth')
 const serviceAccount = require('../../keys/service_account_key.json')
 const serverInfo = require('../../keys/server.ts')
+const { hasServerSecret, requireServerSecret } = require('../shared/server-secret')
+const { InvalidRequestError, withUser, sendError } = require('./routeHelpers')
+
+requireServerSecret(serverInfo)
 
 // we need to initialize the app before we require the api.
 initializeApp({
@@ -14,6 +19,9 @@ initializeApp({
 })
 
 const api = require('./firebaseCalls')
+const { reportMatchResult } = require('./matchResults')
+const { updateOwnProfile, validateUserName } = require('./profile')
+const { notifyProfileChanged } = require('./profileNotifier')
 const { registerTournamentRoutes } = require('./tournamentRoutes')
 
 app.use(express.json()) // for parsing application/json
@@ -22,6 +30,7 @@ const apiLimiter = rateLimit({
     max: 100,
     standardHeaders: true,
     legacyHeaders: false,
+    skip: (req) => hasServerSecret(req, serverInfo),
     message: { error: 'Too many requests, please try again later.' },
 })
 app.use(apiLimiter)
@@ -43,20 +52,10 @@ app.post('/validate-token', (req, res) => {
 })
 
 // handle auth, check for users in db that are logged in.
-app.post('/logged-in', (req, res) => {
-    // if user cannot be verified kick them out of the request
-    getAuth()
-        .verifyIdToken(req.body.idToken)
-        .then((decodedToken) => {
-            console.log('user logged in service')
-            const uid = decodedToken.uid
-            // add user to logged in users collection
-            api.addLoggedInUser(req.body.userEmail, uid)
-        })
-        .catch((err) => {
-            console.log('user touched api without being logged in', err)
-        })
-})
+app.post('/logged-in', withUser(async (req, res, { uid }) => {
+    await api.addLoggedInUser(req.body.userEmail, uid)
+    res.json({ ok: true })
+}))
 
 app.post('/get-logged-in', async (req, res) => {
     try {
@@ -68,71 +67,31 @@ app.post('/get-logged-in', async (req, res) => {
     }
 })
 
-app.post('/log-out', (req, res) => {
-    // if user cannot be verified kick them out of the request
-    getAuth()
-        .verifyIdToken(req.body.idToken)
-        .then(() => {
-            // add user to logged in users collection
-            api.removeLoggedInUser(req.body.userEmail)
-        })
-        .catch((err) => {
-            console.log('user touched api without being logged in', err)
-        })
-})
+app.post('/log-out', withUser(async (req, res) => {
+    await api.removeLoggedInUser(req.body.userEmail)
+    res.json({ ok: true })
+}))
 
 // insecure? - need to test more
-app.post('/log-out-internal', (req, res) => {
-    getAuth()
-        .verifyIdToken(req.body.idToken)
-        .then(() => {
-            api.removeLoggedInUser(req.body.userEmail)
-            res.status(200).send('Logged out')
-        })
-        .catch((err) => {
-            console.log('unauthorized log-out-internal call', err)
-            res.status(403).send('Forbidden')
-        })
-})
+app.post('/log-out-internal', withUser(async (req, res) => {
+    await api.removeLoggedInUser(req.body.userEmail)
+    res.status(200).send('Logged out')
+}))
 
 //profile api
-app.post('/update-user-data', (req, res) => {
-    // if user cannot be verified kick them out of the request
-    getAuth()
-        .verifyIdToken(req.body.idToken)
-        .then((decodedToken) => {
-            const uid = decodedToken.uid
-            // add user to logged in users collection
-            api.updateUserData(req.body.userData, uid)
-        })
-        .catch((err) => {
-            console.log('user touched api without being logged in', err)
-        })
-})
-
-app.post('/update-user-data-socket', async (req, res) => {
-    const authHeader = req.headers['authorization']
-    const token = authHeader && authHeader.split(' ')[1]
-
-    if (token !== serverInfo.SERVER_SECRET) {
-        return res.status(403).send('Forbidden')
-    }
-
-    await api.updateUserData(req.body.userData, req.body.uid)
-
-    res.status(200).send('Updated')
-})
+app.post('/update-user-data', withUser(async (req, res, { uid }) => {
+    await updateOwnProfile(uid, req.body.userData)
+    res.json({ ok: true })
+    await notifyProfileChanged(uid)
+}))
 
 app.post('/update-user-ping', async (req, res) => {
-    const authHeader = req.headers['authorization']
-    const token = authHeader && authHeader.split(' ')[1]
-
-    if (token !== serverInfo.SERVER_SECRET) {
+    if (!hasServerSecret(req, serverInfo)) {
         return res.status(403).send('Forbidden')
     }
 
     try {
-        await api.updateUserData(req.body.userData || {}, req.body.uid)
+        await api.updateUserLocation(req.body.userData || {}, req.body.uid)
         res.status(200).send('Updated')
     } catch (err) {
         console.error('Failed to update user ping from websocket server:', err)
@@ -141,10 +100,7 @@ app.post('/update-user-ping', async (req, res) => {
 })
 
 app.post('/mini-game/rps-result', async (req, res) => {
-    const authHeader = req.headers['authorization']
-    const token = authHeader && authHeader.split(' ')[1]
-
-    if (token !== serverInfo.SERVER_SECRET) {
+    if (!hasServerSecret(req, serverInfo)) {
         return res.status(403).send('Forbidden')
     }
 
@@ -184,7 +140,8 @@ app.post('/get-user-data', async (req, res) => {
         const data = await api.getUserData(req.body.userUID)
 
         if (data) {
-            return res.json(data)
+            const isOwnProfile = decodedToken.uid === req.body.userUID
+            return res.json(isOwnProfile ? data : api.toPublicProfile(data))
         } else {
             return res.status(404).json({ error: 'No user found' })
         }
@@ -195,19 +152,17 @@ app.post('/get-user-data', async (req, res) => {
 })
 
 app.post('/get-user-server', async (req, res) => {
-    const authHeader = req.headers.authorization
-    const token = authHeader && authHeader.split(' ')[1]
-
-    if (token !== serverInfo.SERVER_SECRET) {
+    if (!hasServerSecret(req, serverInfo)) {
         console.log('no access')
         return res.status(403).send('Forbidden')
     }
-    const data = await api.getUserData(req.body.userUID)
 
-    if (data) {
-        return res.json(data)
-    } else {
-        return res.status(404).json({ error: 'No user found' })
+    try {
+        const data = await api.getUserData(req.body.userUID)
+        if (!data) return res.status(404).json({ error: 'No user found' })
+        res.json(data)
+    } catch (err) {
+        sendError(req, res, err)
     }
 })
 
@@ -215,10 +170,15 @@ app.post('/get-user-server', async (req, res) => {
 app.post('/create-account', async (req, res) => {
     try {
         const decodedToken = await getAuth().verifyIdToken(req.body.idToken)
-        const uid = decodedToken.uid
-        await api.createAccount(req.body, uid)
+        if (!decodedToken.email) return res.status(400).json({ error: 'email-required' })
+        const name = validateUserName(req.body.name)
+        await api.createAccount({ name, email: decodedToken.email }, decodedToken.uid)
         res.status(200).json({ created: true })
     } catch (err) {
+        if (err instanceof InvalidRequestError) return sendError(req, res, err)
+        if (err.code === FIRESTORE_ALREADY_EXISTS) {
+            return res.status(409).json({ error: 'account-exists' })
+        }
         console.log('user touched api without being logged in', err)
         res.status(403).json({ error: 'unauthorized' })
     }
@@ -248,19 +208,9 @@ app.post('/get-custom-token', async (req, res) => {
 })
 
 // match related
-app.post('/upload-match', async (req, res) => {
-    console.log('someone is trying to upload a match')
-    try {
-        const decodedToken = await getAuth().verifyIdToken(req.body.idToken)
-        const uid = decodedToken.uid
-        const data = req.body
-        await api.uploadMatchData(data, uid)
-        res.status(200).json({ ok: true })
-    } catch (err) {
-        console.log('user touched api without being logged in', err)
-        res.status(403).json({ error: 'unauthorized' })
-    }
-})
+app.post('/upload-match', withUser(async (req, res, { uid }) => {
+    res.json({ status: await reportMatchResult(req.body, uid) })
+}))
 
 app.post('/get-user-matches', async (req, res) => {
     try {

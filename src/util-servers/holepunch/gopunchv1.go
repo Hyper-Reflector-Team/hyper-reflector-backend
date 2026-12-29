@@ -2,35 +2,35 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"net"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
+	"hyper-reflector-util-servers/matchticket"
 )
 
-// Peer represents a connected client
+const (
+	HOLE_PUNCH_SERVER_PORT = 33334
+
+	// Players repeat their request every second until they get an answer, for 15 seconds at most.
+	matchTimeout    = 60 * time.Second
+	cleanupInterval = 30 * time.Second
+	maxSendAttempts = 3
+)
+
+type Message struct {
+	Ticket string `json:"ticket"`
+	Kill   bool   `json:"kill"`
+}
+
 type Peer struct {
 	UID     string `json:"uid"`
 	Address string `json:"address"`
 	Port    int    `json:"port"`
 }
 
-type peerRecord struct {
-	Peer     Peer
-	LastSeen time.Time
-}
-
-// Message represents incoming JSON message
-type Message struct {
-	UID     string `json:"uid"`
-	PeerUID string `json:"peerUid"`
-	Kill    bool   `json:"kill"`
-	MatchID string `json:"matchId,omitempty"`
-}
-
-// MatchPayload is sent to both peers
 type MatchPayload struct {
 	Peer    Peer   `json:"peer"`
 	MatchID string `json:"matchId"`
@@ -38,238 +38,151 @@ type MatchPayload struct {
 
 type ControlPayload struct {
 	Kill        bool   `json:"kill"`
-	OpponentUID string `json:"opponentUid,omitempty"`
-	Reason      string `json:"reason,omitempty"`
-	MatchID     string `json:"matchId,omitempty"`
+	OpponentUID string `json:"opponentUid"`
+	Reason      string `json:"reason"`
+	MatchID     string `json:"matchId"`
 }
 
-const HOLE_PUNCH_SERVER_PORT int = 33334
+type outgoing struct {
+	to      *net.UDPAddr
+	payload any
+}
 
-var (
-	users          = make(map[string]peerRecord)
-	activePeers    = make(map[string]peerRecord)
-	currentMatchID = make(map[string]string)
-	mu             sync.Mutex
-)
+type match struct {
+	addrs    [2]*net.UDPAddr // by player slot, nil until that player has been heard from
+	paired   bool
+	closed   bool
+	lastSeen time.Time
+}
 
-const peerTimeout = 30 * time.Second
-const cleanupInterval = 30 * time.Second
+type puncher struct {
+	secret  []byte
+	mu      sync.Mutex
+	matches map[string]*match
+}
 
-func main() {
-	addr := net.UDPAddr{
-		Port: HOLE_PUNCH_SERVER_PORT,
-		IP:   net.ParseIP("0.0.0.0"),
+func newPuncher(secret []byte) *puncher {
+	return &puncher{secret: secret, matches: make(map[string]*match)}
+}
+
+// Returns the packets to send, so that nothing is sent while the lock is held.
+func (p *puncher) handle(data []byte, remote *net.UDPAddr, now time.Time) []outgoing {
+	var msg Message
+	if err := json.Unmarshal(data, &msg); err != nil {
+		log.Printf("Ignoring invalid JSON from %s\n", remote)
+		return nil
 	}
-
-	conn, err := net.ListenUDP("udp", &addr)
+	claims, err := matchticket.Verify(msg.Ticket, p.secret, now)
 	if err != nil {
-		log.Fatal("UDP listen error:", err)
+		log.Printf("Ignoring request from %s: %v\n", remote, err)
+		return nil
 	}
-	defer conn.Close()
 
-	log.Println("UDP server listening on", addr.String())
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-	buf := make([]byte, 2048)
+	m := p.matches[claims.MatchID]
+	if m == nil {
+		m = &match{}
+		p.matches[claims.MatchID] = m
+	}
+	m.lastSeen = now
+	peerAddr := m.addrs[1-claims.Slot]
 
-	go func() {
-		ticker := time.NewTicker(cleanupInterval)
-		defer ticker.Stop()
-		for range ticker.C {
-			pruneStalePeers()
+	if msg.Kill {
+		alreadyClosed := m.closed
+		m.closed = true
+		if alreadyClosed || peerAddr == nil {
+			return nil
 		}
-	}()
+		return []outgoing{{peerAddr, closedPayload(claims.MatchID, claims.UID)}}
+	}
 
-	// for {
-	// 	n, remoteAddr, err := conn.ReadFromUDP(buf)
-	// 	if err != nil {
-	// 		log.Println("Read error:", err)
-	// 		continue
-	// 	}
+	if m.closed {
+		return []outgoing{{remote, closedPayload(claims.MatchID, claims.PeerUID)}}
+	}
 
-	// 	go handleMessage(conn, buf[:n], remoteAddr)
-	// }
-	// test fix to see if the copy helps
+	m.addrs[claims.Slot] = remote
+	if peerAddr == nil {
+		return nil
+	}
+
+	out := []outgoing{{remote, peerPayload(claims.MatchID, claims.PeerUID, peerAddr)}}
+	if !m.paired {
+		m.paired = true
+		out = append(out, outgoing{peerAddr, peerPayload(claims.MatchID, claims.UID, remote)})
+		log.Printf("Paired match %s\n", claims.MatchID)
+	}
+	return out
+}
+
+func peerPayload(matchID string, uid string, addr *net.UDPAddr) MatchPayload {
+	return MatchPayload{Peer: Peer{UID: uid, Address: addr.IP.String(), Port: addr.Port}, MatchID: matchID}
+}
+
+func closedPayload(matchID string, closedBy string) ControlPayload {
+	return ControlPayload{Kill: true, OpponentUID: closedBy, Reason: "peer-disconnected", MatchID: matchID}
+}
+
+func (p *puncher) prune(now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for id, m := range p.matches {
+		if now.Sub(m.lastSeen) > matchTimeout {
+			delete(p.matches, id)
+		}
+	}
+}
+
+func (p *puncher) serve(conn *net.UDPConn) error {
+	buf := make([]byte, 2048)
 	for {
-		n, remoteAddr, err := conn.ReadFromUDP(buf)
+		n, remote, err := conn.ReadFromUDP(buf)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
 			log.Println("Read error:", err)
 			continue
 		}
-		dataCopy := make([]byte, n)
-		copy(dataCopy, buf[:n])
-		go handleMessage(conn, dataCopy, remoteAddr)
+		for _, packet := range p.handle(buf[:n], remote, time.Now()) {
+			go send(conn, packet)
+		}
 	}
 }
 
-func handleMessage(conn *net.UDPConn, data []byte, remote *net.UDPAddr) {
-	var msg Message
-	log.Println("server got a message")
-	if err := json.Unmarshal(data, &msg); err != nil {
-		log.Println("Invalid JSON:", err)
-		return
-	}
-
-	if msg.UID == "" || msg.PeerUID == "" {
-		log.Println("Invalid message format")
-		return
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	// if msg.Kill {
-	// 	log.Printf("Removing users: %s & %s\n", msg.UID, msg.PeerUID)
-	// 	delete(users, msg.UID)
-	// 	delete(users, msg.PeerUID)
-	// 	return
-	// }
-
-	// more robust kill code
-	if msg.Kill {
-		handleKillMessage(conn, msg)
-		log.Printf("Kill processed. Remaining users: %d\n", len(users))
-		return
-	}
-
-	if msg.UID == "" || msg.PeerUID == "" {
-		log.Println("Invalid message format (missing uid/peerUid)")
-		return
-	}
-
-	currentPeer := Peer{
-		UID:     msg.UID,
-		Address: remote.IP.String(),
-		Port:    remote.Port,
-	}
-	users[msg.UID] = peerRecord{Peer: currentPeer, LastSeen: time.Now()}
-	activePeers[msg.UID] = peerRecord{Peer: currentPeer, LastSeen: time.Now()}
-
-	log.Printf("Stored %s at %s:%d\n", msg.UID, remote.IP, remote.Port)
-
-	if peer, exists := users[msg.PeerUID]; exists {
-		matchID := sendMatchData(conn, currentPeer, peer.Peer)
-		currentMatchID[msg.UID] = matchID
-		currentMatchID[msg.PeerUID] = matchID
-		delete(users, msg.UID)
-		delete(users, msg.PeerUID)
-	}
-}
-
-func sendMatchData(conn *net.UDPConn, a, b Peer) string {
-	start := time.Now()
-
-	matchID := uuid.New().String()
-
-	msgToA, _ := json.Marshal(MatchPayload{
-		Peer:    b,
-		MatchID: matchID,
-	})
-
-	msgToB, _ := json.Marshal(MatchPayload{
-		Peer:    a,
-		MatchID: matchID,
-	})
-
-	send(conn, msgToA, a)
-	send(conn, msgToB, b)
-
-	duration := time.Since(start)
-	log.Printf("Match data sent to %s and %s in %s\n", a.UID, b.UID, duration)
-	return matchID
-}
-
-func handleKillMessage(conn *net.UDPConn, msg Message) {
-	matchID := currentMatchID[msg.UID]
-	if matchID == "" {
-		matchID = currentMatchID[msg.PeerUID]
-	}
-	if msg.MatchID != "" {
-		if matchID == "" {
-			log.Printf("Ignoring kill from %s with unknown matchId %s\n", msg.UID, msg.MatchID)
-			return
-		}
-		if matchID != msg.MatchID {
-			log.Printf("Ignoring kill from %s with stale matchId %s (current %s)\n", msg.UID, msg.MatchID, matchID)
-			return
-		}
-	}
-
-	var peer Peer
-	peerExists := false
-	if msg.PeerUID != "" {
-		if storedPeer, ok := activePeers[msg.PeerUID]; ok {
-			peer = storedPeer.Peer
-			peerExists = true
-		}
-	}
-
-	if msg.UID != "" {
-		delete(activePeers, msg.UID)
-	}
-	if msg.PeerUID != "" {
-		delete(activePeers, msg.PeerUID)
-	}
-
-	if !peerExists {
-		return
-	}
-
-	payload := ControlPayload{
-		Kill:        true,
-		OpponentUID: msg.UID,
-		Reason:      "peer-disconnected",
-		MatchID:     matchID,
-	}
-	msgBytes, err := json.Marshal(payload)
+func send(conn *net.UDPConn, packet outgoing) {
+	data, err := json.Marshal(packet.payload)
 	if err != nil {
-		log.Println("Failed to marshal kill payload:", err)
+		log.Println("Failed to encode reply:", err)
 		return
 	}
-	send(conn, msgBytes, peer)
-
-	if msg.UID != "" {
-		delete(currentMatchID, msg.UID)
-	}
-	if msg.PeerUID != "" {
-		delete(currentMatchID, msg.PeerUID)
-	}
-}
-
-func send(conn *net.UDPConn, msg []byte, peer Peer) {
-	addr := net.UDPAddr{
-		IP:   net.ParseIP(peer.Address),
-		Port: peer.Port,
-	}
-	const maxAttempts = 3
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		_, err := conn.WriteToUDP(msg, &addr)
-		if err == nil {
-			log.Printf("Sent peer info to %s\n", peer.UID)
+	for attempt := 1; attempt <= maxSendAttempts; attempt++ {
+		if _, err = conn.WriteToUDP(data, packet.to); err == nil {
 			return
 		}
-		log.Printf("Error sending to %s (attempt %d/%d): %v\n", peer.UID, attempt, maxAttempts, err)
-		if attempt < maxAttempts {
-			time.Sleep(50 * time.Millisecond)
-		}
+		time.Sleep(50 * time.Millisecond)
 	}
+	log.Printf("Failed to reply to %s: %v\n", packet.to, err)
 }
 
-func pruneStalePeers() {
-	now := time.Now()
-	mu.Lock()
-	defer mu.Unlock()
-
-	for uid, record := range users {
-		if now.Sub(record.LastSeen) > peerTimeout {
-			delete(users, uid)
-			log.Printf("Removed stale waiting peer %s\n", uid)
-		}
+func main() {
+	secret, err := matchticket.SecretFromEnv()
+	if err != nil {
+		log.Fatal(err)
 	}
-
-	for uid, record := range activePeers {
-		if now.Sub(record.LastSeen) > peerTimeout {
-			delete(activePeers, uid)
-			log.Printf("Removed stale active peer %s\n", uid)
-		}
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: HOLE_PUNCH_SERVER_PORT, IP: net.IPv4zero})
+	if err != nil {
+		log.Fatal("UDP listen error: ", err)
 	}
+	defer conn.Close()
+	log.Println("UDP server listening on", conn.LocalAddr())
+
+	p := newPuncher(secret)
+	go func() {
+		for now := range time.Tick(cleanupInterval) {
+			p.prune(now)
+		}
+	}()
+	log.Fatal(p.serve(conn))
 }
