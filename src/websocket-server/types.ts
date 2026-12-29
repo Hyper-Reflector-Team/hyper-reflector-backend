@@ -152,7 +152,6 @@ export type SignalMessage =
     | { type: 'rank-queue-decline'; matchId: string; uid: string }
     | { type: 'tournament-subscribe'; tournamentId: string; uid: string }
     | { type: 'tournament-unsubscribe'; tournamentId: string; uid: string }
-    | { type: 'tournament-changed'; tournamentId: string; uid: string }
     | { type: 'code-create'; gameName: string }
     | { type: 'code-join'; code: string }
     | { type: 'code-cancel' }

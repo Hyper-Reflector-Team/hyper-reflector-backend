@@ -1,385 +1,429 @@
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
 const { randomUUID } = require('crypto')
+const { isDeepStrictEqual } = require('util')
 const engine = require('./tournamentEngine')
+const { InvalidRequestError } = require('./routeHelpers')
+const { createCache } = require('./tournamentCache')
+const { notifyTournamentChanged } = require('./socketNotifier')
 
 const db = getFirestore()
 const usersRef = db.collection('users')
 const tournamentsRef = db.collection('tournaments')
 const historyRef = db.collection('tournament-history')
 
-const NON_TERMINAL_STATUSES = ['registration_open', 'seeding', 'in_progress', 'paused']
+const NOT_STARTED = ['registration_open', 'seeding']
+const NOT_FINISHED = [...NOT_STARTED, 'in_progress', 'paused']
+const MAX_NAME_LENGTH = 48
+const MAX_DESCRIPTION_LENGTH = 200
+const MAX_GUEST_NAME_LENGTH = 32
+const MAX_SHORT_TEXT_LENGTH = 64
+const MAX_MOCK_PLAYERS = 64
+const DEFAULT_ELO = 1200
 
-async function lookupUserSummary(uid) {
-    const snapshot = await usersRef.where('uid', '==', uid).limit(1).get()
-    if (snapshot.empty) return null
-    const data = snapshot.docs[0].data()
-    return {
-        uid,
-        userName: data.userName || uid,
-        countryCode: data.countryCode || '',
-        accountElo: typeof data.accountElo === 'number' ? data.accountElo : 1200,
+const viewCache = createCache()
+const listCache = createCache()
+
+const refuse = (message, status) => {
+    throw new InvalidRequestError(message, status)
+}
+
+function tournamentRef(tournamentId) {
+    if (typeof tournamentId !== 'string' || !/^[\w-]{1,64}$/.test(tournamentId)) refuse('Tournament not found', 404)
+    return tournamentsRef.doc(tournamentId)
+}
+
+// ── What everyone may see ──────────────────────────────────────────────────────
+
+const toMillis = (value) => (typeof value?.toMillis === 'function' ? value.toMillis() : value ?? null)
+
+const toPublicTournament = (id, data) => ({
+    id,
+    name: data.name,
+    description: data.description,
+    gameName: data.gameName,
+    format: data.format,
+    organizerUid: data.organizerUid,
+    maxParticipants: data.maxParticipants,
+    status: data.status,
+    startDate: data.startDate ?? null,
+    timezone: data.timezone ?? null,
+    createdAt: toMillis(data.createdAt),
+})
+
+const toPublicRegistration = (data) => ({
+    uid: data.uid,
+    userName: data.userName,
+    countryCode: data.countryCode,
+    accountElo: data.accountElo,
+    seed: data.seed ?? null,
+    isMock: data.isMock === true,
+    isGuest: data.isGuest === true,
+    registeredAt: toMillis(data.registeredAt),
+})
+
+/** Players who were never given a seed come last, in the order they signed up. */
+const inSeedOrder = (registrations) =>
+    [...registrations].sort((a, b) => (a.seed ?? Infinity) - (b.seed ?? Infinity) || 0)
+
+const signUpOrder = (ref) => ref.collection('registrations').orderBy('registeredAt', 'asc')
+
+function getTournamentView(tournamentId) {
+    const ref = tournamentRef(tournamentId)
+    return viewCache.get(tournamentId, async () => {
+        const [doc, registrations, matches] = await Promise.all([
+            ref.get(),
+            signUpOrder(ref).get(),
+            ref.collection('matches').get(),
+        ])
+        if (!doc.exists) refuse('Tournament not found', 404)
+        return {
+            tournament: toPublicTournament(doc.id, doc.data()),
+            registrations: inSeedOrder(registrations.docs.map((d) => toPublicRegistration(d.data()))),
+            matches: matches.docs.map((d) => d.data()),
+        }
+    })
+}
+
+function listTournaments(limit, cursorId) {
+    const pageSize = Math.min(Math.max(Math.floor(Number(limit)) || 25, 1), 50)
+    const cursorRef = cursorId ? tournamentRef(cursorId) : null
+    return listCache.get(`${pageSize}/${cursorId || ''}`, async () => {
+        let query = tournamentsRef.orderBy('createdAt', 'desc').limit(pageSize)
+        if (cursorRef) {
+            const cursorDoc = await cursorRef.get()
+            if (!cursorDoc.exists) refuse('Unknown page')
+            query = query.startAfter(cursorDoc)
+        }
+        const { docs } = await query.get()
+        const tournaments = await Promise.all(
+            docs.map(async (doc) => ({
+                ...toPublicTournament(doc.id, doc.data()),
+                registrationCount: (await tournamentsRef.doc(doc.id).collection('registrations').count().get()).data().count,
+            }))
+        )
+        return { tournaments, nextCursor: docs.length === pageSize ? docs[docs.length - 1].id : null }
+    })
+}
+
+// ── Changes ────────────────────────────────────────────────────────────────────
+
+function announceChange(tournamentId) {
+    viewCache.delete(tournamentId)
+    listCache.clear()
+    void notifyTournamentChanged(tournamentId)
+}
+
+/** Bracket rules are plain errors, and are the organizer's to read. Anything else is a fault of ours. */
+function followRules(work) {
+    try {
+        return work()
+    } catch (error) {
+        if (error.constructor === Error) throw new InvalidRequestError(error.message)
+        throw error
     }
 }
 
-function tournamentDocData(doc) {
-    if (!doc.exists) return null
-    return { id: doc.id, ...doc.data() }
+function writeDifferences(tx, collection, idOf, before, after) {
+    if (!after) return
+    const old = new Map(before.map((item) => [idOf(item), item]))
+    for (const item of after) {
+        const id = idOf(item)
+        if (!isDeepStrictEqual(old.get(id), item)) tx.set(collection.doc(id), item)
+        old.delete(id)
+    }
+    for (const id of old.keys()) tx.delete(collection.doc(id))
 }
 
-async function createTournament({ name, description, gameName, format, maxParticipants, startDate, timezone, organizerUid }) {
-    if (!name || !organizerUid) throw new Error('name and organizerUid are required')
-    if (format !== 'single-elim' && format !== 'double-elim') throw new Error('format must be single-elim or double-elim')
-    if (startDate && new Date(startDate).getTime() < Date.now()) throw new Error('startDate must be in the future')
+/**
+ * Reads a tournament, lets `work` decide what changes, and saves all of it or nothing.
+ * `work` returns any of: tournament (fields to update), registrations, matches (complete lists), placements, result.
+ */
+async function changeTournament(tournamentId, work) {
+    const ref = tournamentRef(tournamentId)
+    const result = await db.runTransaction(async (tx) => {
+        const doc = await tx.get(ref)
+        if (!doc.exists) refuse('Tournament not found', 404)
+        const signedUp = (await tx.get(signUpOrder(ref))).docs.map((d) => d.data())
+        const matches = (await tx.get(ref.collection('matches'))).docs.map((d) => d.data())
+        const tournament = doc.data()
+        const registrations = inSeedOrder(signedUp)
 
-    const docRef = tournamentsRef.doc()
+        const changes = followRules(() => work({ tournament, registrations, matches }))
+
+        writeDifferences(tx, ref.collection('registrations'), (r) => r.uid, signedUp, changes.registrations)
+        writeDifferences(tx, ref.collection('matches'), (m) => m.id, matches, changes.matches)
+        if (changes.tournament) tx.update(ref, changes.tournament)
+        if (changes.placements !== undefined) {
+            writeHistory(tx, doc.id, tournament, registrations, changes.placements)
+        }
+        return changes.result ?? { ok: true }
+    })
+    announceChange(tournamentId)
+    return result
+}
+
+const changeAsOrganizer = (tournamentId, organizerUid, work) =>
+    changeTournament(tournamentId, (state) => {
+        if (state.tournament.organizerUid !== organizerUid) refuse('Only the organizer can do that', 403)
+        return work(state)
+    })
+
+function requireStatus({ tournament }, allowed) {
+    if (!allowed.includes(tournament.status)) {
+        refuse(`Cannot do that while the tournament is ${tournament.status.replace('_', ' ')}`)
+    }
+}
+
+/** No placements removes what was written when the tournament was completed. */
+function writeHistory(tx, tournamentId, tournament, registrations, placements) {
+    const entryRef = (uid) => historyRef.doc(uid).collection('entries').doc(tournamentId)
+    const accounts = registrations.filter((r) => !r.isMock && !r.isGuest)
+    for (const { uid } of accounts) {
+        const placed = placements?.find((p) => p.uid === uid)
+        if (!placements) tx.delete(entryRef(uid))
+        else if (placed) {
+            tx.set(entryRef(uid), {
+                tournamentName: tournament.name,
+                format: tournament.format,
+                placement: placed.placement,
+                note: placed.note || null,
+                participantCount: placements.length,
+                completedAt: FieldValue.serverTimestamp(),
+            })
+        }
+    }
+}
+
+const buildBracket = (tournament, registrations) =>
+    engine.generateBracket(registrations.map(({ uid, userName }) => ({ uid, userName })), tournament.format).matches
+
+/** New players or seeds change a bracket that was already made but not started. */
+const withPlayers = (tournament, registrations) => ({
+    registrations,
+    ...(tournament.status === 'seeding' && { matches: buildBracket(tournament, registrations) }),
+})
+
+const playerLimit = ({ maxParticipants, format }) => Math.min(maxParticipants ?? Infinity, engine.MAX_PLAYERS[format])
+
+function requireRoom(tournament, registrations) {
+    if (registrations.length >= playerLimit(tournament)) refuse('This tournament is full')
+}
+
+const makeRegistration = (player) => ({
+    countryCode: '',
+    accountElo: DEFAULT_ELO,
+    seed: null,
+    registeredAt: FieldValue.serverTimestamp(),
+    ...player,
+})
+
+async function findAccount(uid) {
+    if (typeof uid !== 'string' || !uid) refuse('User not found', 404)
+    const snapshot = await usersRef.where('uid', '==', uid).limit(1).get()
+    if (snapshot.empty) refuse('User not found', 404)
+    const data = snapshot.docs[0].data()
+    return {
+        uid,
+        userName: data.userName || 'Unknown player',
+        countryCode: data.countryCode || '',
+        accountElo: typeof data.accountElo === 'number' ? data.accountElo : DEFAULT_ELO,
+    }
+}
+
+function cleanText(value, maxLength, label) {
+    if (value == null) return ''
+    if (typeof value !== 'string' || value.trim().length > maxLength) refuse(`${label} can be up to ${maxLength} characters`)
+    return value.trim()
+}
+
+/** Checks only the details that were given. */
+function cleanDetails(input) {
+    const details = {}
+    if (input.name !== undefined) {
+        details.name = cleanText(input.name, MAX_NAME_LENGTH, 'The name')
+        if (!details.name) refuse('A name is required')
+    }
+    if (input.description !== undefined) {
+        details.description = cleanText(input.description, MAX_DESCRIPTION_LENGTH, 'The description')
+    }
+    if (input.gameName !== undefined) details.gameName = cleanText(input.gameName, MAX_SHORT_TEXT_LENGTH, 'The game') || null
+    if (input.timezone !== undefined) details.timezone = cleanText(input.timezone, MAX_SHORT_TEXT_LENGTH, 'The timezone') || null
+    if (input.startDate !== undefined) {
+        details.startDate = cleanText(input.startDate, MAX_SHORT_TEXT_LENGTH, 'The start date') || null
+        if (details.startDate && Number.isNaN(Date.parse(details.startDate))) refuse('The start date is not a date')
+    }
+    if (input.maxParticipants !== undefined) {
+        const max = input.maxParticipants || null
+        if (max !== null && (!Number.isInteger(max) || max < 2 || max > 256)) refuse('The player limit must be from 2 to 256')
+        details.maxParticipants = max
+    }
+    return details
+}
+
+const requireFutureStart = (startDate) => {
+    if (startDate && Date.parse(startDate) < Date.now()) refuse('The start date must be in the future')
+}
+
+async function createTournament(input, organizerUid) {
+    if (!Object.hasOwn(engine.MAX_PLAYERS, input.format)) refuse('Unknown format')
+    const details = cleanDetails({ name: '', description: '', gameName: '', maxParticipants: null, startDate: null, timezone: null, ...input })
+    requireFutureStart(details.startDate)
+
+    const ref = tournamentsRef.doc()
     const tournament = {
-        name,
-        description: description || '',
-        gameName: gameName || null,
-        format,
+        ...details,
+        format: input.format,
         organizerUid,
-        maxParticipants: maxParticipants || null,
-        startDate: startDate || null,
-        timezone: timezone || null,
         status: 'registration_open',
         createdAt: FieldValue.serverTimestamp(),
         startedAt: null,
         completedAt: null,
         cancelledAt: null,
     }
-    await docRef.set(tournament)
-    return { id: docRef.id, ...tournament }
+    await ref.set(tournament)
+    listCache.clear()
+    return { tournament: { ...toPublicTournament(ref.id, tournament), createdAt: Date.now() } }
 }
 
-async function getTournament(tournamentId) {
-    const doc = await tournamentsRef.doc(tournamentId).get()
-    return tournamentDocData(doc)
-}
-
-async function listTournaments(limit = 25, cursorId = null) {
-    const pageSize = Math.min(Number(limit) || 25, 50)
-    let query = tournamentsRef.orderBy('createdAt', 'desc').limit(pageSize)
-    if (cursorId) {
-        const cursorDoc = await tournamentsRef.doc(cursorId).get()
-        if (cursorDoc.exists) query = query.startAfter(cursorDoc)
-    }
-    const snapshot = await query.get()
-    const tournaments = snapshot.docs.map((doc) => tournamentDocData(doc))
-    const lastDoc = snapshot.docs[snapshot.docs.length - 1]
-    return { tournaments, nextCursor: lastDoc ? lastDoc.id : null }
-}
-
-async function listRegistrations(tournamentId) {
-    const snapshot = await tournamentsRef.doc(tournamentId).collection('registrations').orderBy('registeredAt', 'asc').get()
-    return snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }))
-}
-
-async function registerForTournament(tournamentId, uid) {
-    const userSummary = await lookupUserSummary(uid)
-    if (!userSummary) throw new Error('User not found')
-
-    const tournamentDocRef = tournamentsRef.doc(tournamentId)
-    const registrationRef = tournamentDocRef.collection('registrations').doc(uid)
-
-    return db.runTransaction(async (tx) => {
-        const tournamentDoc = await tx.get(tournamentDocRef)
-        if (!tournamentDoc.exists) throw new Error('Tournament not found')
-        const tournament = tournamentDoc.data()
-        if (tournament.status !== 'registration_open') throw new Error('Registration is not open for this tournament')
-
-        const existing = await tx.get(registrationRef)
-        if (existing.exists) throw new Error('Already registered')
-
-        if (tournament.maxParticipants) {
-            const countSnapshot = await tx.get(tournamentDocRef.collection('registrations'))
-            if (countSnapshot.size >= tournament.maxParticipants) throw new Error('Tournament is full')
+const updateTournament = (tournamentId, input, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, ({ tournament, registrations }) => {
+        const details = cleanDetails(input)
+        if (details.maxParticipants && details.maxParticipants < registrations.length) {
+            refuse('The player limit cannot be lower than the number of players')
         }
+        if (tournament.status === 'registration_open' && details.startDate !== tournament.startDate) {
+            requireFutureStart(details.startDate)
+        }
+        return Object.keys(details).length ? { tournament: details } : {}
+    })
 
-        tx.set(registrationRef, {
-            ...userSummary,
-            seed: null,
-            registeredAt: FieldValue.serverTimestamp(),
-        })
-        return { registered: true }
+async function register(tournamentId, uid) {
+    const player = await findAccount(uid)
+    return changeTournament(tournamentId, (state) => {
+        const { tournament, registrations } = state
+        requireStatus(state, ['registration_open'])
+        if (registrations.some((r) => r.uid === uid)) refuse('Already registered')
+        requireRoom(tournament, registrations)
+        return { registrations: [...registrations, makeRegistration(player)] }
     })
 }
 
-async function withdrawFromTournament(tournamentId, uid) {
-    const tournamentDocRef = tournamentsRef.doc(tournamentId)
-    const registrationRef = tournamentDocRef.collection('registrations').doc(uid)
-
-    return db.runTransaction(async (tx) => {
-        const tournamentDoc = await tx.get(tournamentDocRef)
-        if (!tournamentDoc.exists) throw new Error('Tournament not found')
-        if (tournamentDoc.data().status !== 'registration_open') {
-            throw new Error('Cannot withdraw once seeding has started — contact the organizer')
+const withdraw = (tournamentId, uid) =>
+    changeTournament(tournamentId, ({ tournament, registrations }) => {
+        if (tournament.status !== 'registration_open') {
+            refuse('The bracket has been made, so ask the organizer to remove you')
         }
-        tx.delete(registrationRef)
-        return { withdrawn: true }
+        return { registrations: registrations.filter((r) => r.uid !== uid) }
+    })
+
+/** Adds an account when given a uid, or someone without one when given a name. */
+async function addPlayer(tournamentId, { uid, name }, organizerUid) {
+    const guestName = uid ? null : cleanText(name, MAX_GUEST_NAME_LENGTH, 'A player name').replace(/\p{C}/gu, '')
+    if (!uid && !guestName) refuse('Enter a player name')
+    const player = uid ? await findAccount(uid) : { uid: `guest-${randomUUID()}`, userName: guestName, isGuest: true }
+
+    return changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        const { tournament, registrations } = state
+        requireStatus(state, NOT_STARTED)
+        const isSame = (r) => r.uid === player.uid || (player.isGuest && r.userName.toLowerCase() === guestName.toLowerCase())
+        if (registrations.some(isSame)) refuse(`${player.userName} is already in this tournament`)
+        requireRoom(tournament, registrations)
+        return withPlayers(tournament, [...registrations, makeRegistration(player)])
     })
 }
 
-function assertOrganizer(tournament, uid) {
-    if (!tournament) throw new Error('Tournament not found')
-    if (tournament.organizerUid !== uid) throw new Error('Only the organizer can do that')
-}
-
-function orderParticipants(registrations, seedBy) {
-    const list = registrations.map((r) => ({ uid: r.uid, userName: r.userName, accountElo: r.accountElo }))
-    if (seedBy === 'rating') {
-        list.sort((a, b) => (b.accountElo ?? 1200) - (a.accountElo ?? 1200))
-    }
-    return list.map(({ uid, userName }) => ({ uid, userName }))
-}
-
-async function generateBracket(tournamentId, organizerUid, seedBy = 'registration') {
-    const tournamentDocRef = tournamentsRef.doc(tournamentId)
-    const tournamentDoc = await tournamentDocRef.get()
-    const tournament = tournamentDocData(tournamentDoc)
-    assertOrganizer(tournament, organizerUid)
-
-    if (tournament.status !== 'registration_open' && tournament.status !== 'seeding') {
-        throw new Error(`Cannot generate a bracket from status ${tournament.status}`)
-    }
-
-    const registrations = await listRegistrations(tournamentId)
-    if (registrations.length < 2) throw new Error('At least 2 registered players are required')
-
-    const participants = orderParticipants(registrations, seedBy)
-    const { matches } = engine.generateBracket(participants, tournament.format)
-
-    const batch = db.batch()
-    const matchesRef = tournamentDocRef.collection('matches')
-    for (const match of matches) {
-        batch.set(matchesRef.doc(match.id), match)
-    }
-    batch.update(tournamentDocRef, { status: 'seeding' })
-    await batch.commit()
-
-    return { matches }
-}
-
-async function addMockRegistrations(tournamentId, count, organizerUid) {
-    const tournamentDocRef = tournamentsRef.doc(tournamentId)
-    const tournament = await getTournament(tournamentId)
-    assertOrganizer(tournament, organizerUid)
-    if (tournament.status !== 'registration_open') throw new Error('Mock players can only be added while registration is open')
-
-    const existing = await listRegistrations(tournamentId)
-    const safeCount = Math.min(Math.max(Number(count) || 0, 1), 64)
-
-    const batch = db.batch()
-    const created = []
-    for (let i = 0; i < safeCount; i++) {
-        if (tournament.maxParticipants && existing.length + created.length >= tournament.maxParticipants) break
-        const uid = `mock-${randomUUID().slice(0, 8)}`
-        const registration = {
-            uid,
-            userName: `Mock Player ${existing.length + created.length + 1}`,
-            countryCode: '',
-            accountElo: 1200,
-            seed: null,
-            isMock: true,
-            registeredAt: FieldValue.serverTimestamp(),
+const addMockPlayers = (tournamentId, count, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        const { tournament, registrations } = state
+        requireStatus(state, NOT_STARTED)
+        requireRoom(tournament, registrations)
+        const wanted = Math.min(Math.max(Math.floor(Number(count)) || 1, 1), MAX_MOCK_PLAYERS)
+        const players = [...registrations]
+        while (players.length < Math.min(registrations.length + wanted, playerLimit(tournament))) {
+            const userName = `Mock Player ${players.length + 1}`
+            players.push(makeRegistration({ uid: `mock-${randomUUID().slice(0, 8)}`, userName, isMock: true }))
         }
-        batch.set(tournamentDocRef.collection('registrations').doc(uid), registration)
-        created.push(registration)
-    }
-    await batch.commit()
-    return { added: created.length }
-}
-
-async function removeRegistration(tournamentId, uid, organizerUid) {
-    const tournament = await getTournament(tournamentId)
-    assertOrganizer(tournament, organizerUid)
-    if (tournament.status !== 'registration_open') throw new Error('Registrations can only be removed while registration is open')
-    await tournamentsRef.doc(tournamentId).collection('registrations').doc(uid).delete()
-    return { removed: true }
-}
-
-async function startTournament(tournamentId, organizerUid, seedBy = 'registration') {
-    const tournamentDocRef = tournamentsRef.doc(tournamentId)
-    const tournamentDoc = await tournamentDocRef.get()
-    const tournament = tournamentDocData(tournamentDoc)
-    assertOrganizer(tournament, organizerUid)
-    if (tournament.status !== 'registration_open' && tournament.status !== 'seeding') {
-        throw new Error(`Cannot start from status ${tournament.status}`)
-    }
-
-    if (tournament.status === 'registration_open') {
-        const registrations = await listRegistrations(tournamentId)
-        if (registrations.length < 2) throw new Error('At least 2 registered players are required')
-        const participants = orderParticipants(registrations, seedBy)
-        const { matches } = engine.generateBracket(participants, tournament.format)
-
-        const batch = db.batch()
-        const matchesRef = tournamentDocRef.collection('matches')
-        for (const match of matches) {
-            batch.set(matchesRef.doc(match.id), match)
-        }
-        batch.update(tournamentDocRef, { status: 'in_progress', startedAt: FieldValue.serverTimestamp() })
-        await batch.commit()
-    } else {
-        await tournamentDocRef.update({ status: 'in_progress', startedAt: FieldValue.serverTimestamp() })
-    }
-
-    return { started: true }
-}
-
-async function listMatches(tournamentId) {
-    const snapshot = await tournamentsRef.doc(tournamentId).collection('matches').get()
-    return snapshot.docs.map((doc) => doc.data())
-}
-
-async function assignSlot(tournamentId, matchId, slotNum, uid, organizerUid) {
-    const tournamentDocRef = tournamentsRef.doc(tournamentId)
-    const tournament = await getTournament(tournamentId)
-    assertOrganizer(tournament, organizerUid)
-    if (tournament.status === 'cancelled') throw new Error('Cannot edit a cancelled tournament')
-    if (slotNum !== 1 && slotNum !== 2) throw new Error('slotNum must be 1 or 2')
-
-    let participant = null
-    if (uid) {
-        const registrations = await listRegistrations(tournamentId)
-        participant = registrations.find((r) => r.uid === uid)
-        if (!participant) throw new Error('User not found')
-    }
-
-    const matchesRef = tournamentDocRef.collection('matches')
-    return db.runTransaction(async (tx) => {
-        const snapshot = await tx.get(matchesRef)
-        const existingMatches = snapshot.docs.map((doc) => doc.data())
-        if (!existingMatches.some((m) => m.id === matchId)) throw new Error('Match not found')
-
-        const { changed } = engine.assignSlot(existingMatches, matchId, slotNum, participant)
-        for (const match of changed) tx.set(matchesRef.doc(match.id), match)
-        return { updated: true }
+        return withPlayers(tournament, players)
     })
-}
 
-async function setStatus(tournamentId, organizerUid, fromStatuses, toStatus, extraFields = {}) {
-    const tournament = await getTournament(tournamentId)
-    assertOrganizer(tournament, organizerUid)
-    if (!fromStatuses.includes(tournament.status)) {
-        throw new Error(`Cannot move to ${toStatus} from status ${tournament.status}`)
-    }
-    await tournamentsRef.doc(tournamentId).update({ status: toStatus, ...extraFields })
-    return { status: toStatus }
-}
-
-async function pauseTournament(tournamentId, organizerUid) {
-    return setStatus(tournamentId, organizerUid, ['in_progress'], 'paused')
-}
-
-async function resumeTournament(tournamentId, organizerUid) {
-    return setStatus(tournamentId, organizerUid, ['paused'], 'in_progress')
-}
-
-async function cancelTournament(tournamentId, organizerUid) {
-    return setStatus(tournamentId, organizerUid, NON_TERMINAL_STATUSES, 'cancelled', {
-        cancelledAt: FieldValue.serverTimestamp(),
+const removePlayer = (tournamentId, uid, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_STARTED)
+        return withPlayers(state.tournament, state.registrations.filter((r) => r.uid !== uid))
     })
-}
 
-async function reportMatchWinner(tournamentId, matchId, winnerUid, organizerUid) {
-    const tournamentDocRef = tournamentsRef.doc(tournamentId)
-    const tournament = await getTournament(tournamentId)
-    assertOrganizer(tournament, organizerUid)
-    if (tournament.status !== 'in_progress') throw new Error(`Cannot report a match while tournament status is ${tournament.status}`)
+/** Best seed first. Players who joined since the organizer loaded the list go last. */
+const setSeeds = (tournamentId, uids, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_STARTED)
+        if (!Array.isArray(uids)) refuse('The seed order must be a list of players')
+        const place = new Map(uids.map((uid, i) => [uid, i]))
+        const seeded = [...state.registrations]
+            .sort((a, b) => (place.get(a.uid) ?? uids.length) - (place.get(b.uid) ?? uids.length))
+            .map((r, i) => ({ ...r, seed: i + 1 }))
+        return withPlayers(state.tournament, seeded)
+    })
 
-    const existingMatches = await listMatches(tournamentId)
-    const result = engine.advanceMatch(existingMatches, matchId, winnerUid)
+const generateBracket = (tournamentId, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_STARTED)
+        return { tournament: { status: 'seeding' }, matches: buildBracket(state.tournament, state.registrations) }
+    })
 
-    const batch = db.batch()
-    const matchesRef = tournamentDocRef.collection('matches')
-    for (const match of result.matches) {
-        batch.set(matchesRef.doc(match.id), match)
-    }
-
-    if (result.completed) {
-        batch.update(tournamentDocRef, { status: 'completed', completedAt: FieldValue.serverTimestamp() })
-    }
-    await batch.commit()
-
-    if (result.completed) {
-        const participantCount = result.placements.length
-        await Promise.all(
-            result.placements.map((p) =>
-                historyRef
-                    .doc(p.uid)
-                    .collection('entries')
-                    .doc(tournamentId)
-                    .set({
-                        tournamentName: tournament.name,
-                        format: tournament.format,
-                        placement: p.placement,
-                        note: p.note || null,
-                        participantCount,
-                        completedAt: FieldValue.serverTimestamp(),
-                    })
-            )
-        )
-    }
-
-    return result
-}
-
-async function revertMatchWinner(tournamentId, matchId, organizerUid) {
-    const tournamentDocRef = tournamentsRef.doc(tournamentId)
-    const tournament = await getTournament(tournamentId)
-    assertOrganizer(tournament, organizerUid)
-    if (!['in_progress', 'paused', 'completed'].includes(tournament.status)) {
-        throw new Error(`Cannot revert a match while tournament status is ${tournament.status}`)
-    }
-
-    const existingMatches = await listMatches(tournamentId)
-    const { matches, wasFinal } = engine.revertMatch(existingMatches, matchId)
-
-    const batch = db.batch()
-    const matchesRef = tournamentDocRef.collection('matches')
-    for (const match of matches) {
-        batch.set(matchesRef.doc(match.id), match)
-    }
-
-    const uncompleting = wasFinal && tournament.status === 'completed'
-    if (uncompleting) {
-        batch.update(tournamentDocRef, { status: 'in_progress', completedAt: null })
-    }
-    await batch.commit()
-
-    if (uncompleting) {
-        const registrations = await listRegistrations(tournamentId)
-        await Promise.all(
-            registrations.map((r) => historyRef.doc(r.uid).collection('entries').doc(tournamentId).delete())
-        )
-    }
-
-    return { matches, reverted: true }
-}
-
-async function updateTournamentDetails(tournamentId, organizerUid, { name, description, gameName, startDate, timezone, maxParticipants }) {
-    const tournament = await getTournament(tournamentId)
-    assertOrganizer(tournament, organizerUid)
-
-    if (name !== undefined && !name.trim()) throw new Error('name is required')
-    if (maxParticipants !== undefined && maxParticipants !== null) {
-        const registrations = await listRegistrations(tournamentId)
-        if (maxParticipants < registrations.length) {
-            throw new Error('maxParticipants cannot be lower than the current registration count')
+const startTournament = (tournamentId, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_STARTED)
+        return {
+            tournament: { status: 'in_progress', startedAt: FieldValue.serverTimestamp() },
+            ...(state.tournament.status === 'registration_open' && {
+                matches: buildBracket(state.tournament, state.registrations),
+            }),
         }
-    }
+    })
 
-    if (startDate !== undefined && startDate && tournament.status === 'registration_open') {
-        if (new Date(startDate).getTime() < Date.now()) throw new Error('startDate must be in the future')
-    }
+const setStatus = (tournamentId, organizerUid, from, fields) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, from)
+        return { tournament: fields }
+    })
 
-    const fields = { name, description, gameName, startDate, timezone, maxParticipants }
-    const updates = Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined))
-    if (Object.keys(updates).length === 0) return { updated: false }
+const pauseTournament = (tournamentId, organizerUid) =>
+    setStatus(tournamentId, organizerUid, ['in_progress'], { status: 'paused' })
+const resumeTournament = (tournamentId, organizerUid) =>
+    setStatus(tournamentId, organizerUid, ['paused'], { status: 'in_progress' })
+const cancelTournament = (tournamentId, organizerUid) =>
+    setStatus(tournamentId, organizerUid, NOT_FINISHED, { status: 'cancelled', cancelledAt: FieldValue.serverTimestamp() })
 
-    await tournamentsRef.doc(tournamentId).update(updates)
-    return { updated: true }
-}
+const assignSlot = (tournamentId, { matchId, slotNum, uid }, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_FINISHED)
+        if (slotNum !== 1 && slotNum !== 2) refuse('slotNum must be 1 or 2')
+        const player = uid ? state.registrations.find((r) => r.uid === uid) : null
+        if (player === undefined) refuse('Player not found', 404)
+        return { matches: engine.assignSlot(state.matches, matchId, slotNum, player).matches }
+    })
+
+const swapPlayers = (tournamentId, uidA, uidB, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_FINISHED)
+        return { matches: engine.swapPlayers(state.matches, uidA, uidB).matches }
+    })
+
+const reportMatch = (tournamentId, matchId, winnerUid, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, ['in_progress'])
+        const { matches, completed, placements } = engine.advanceMatch(state.matches, matchId, winnerUid)
+        if (!completed) return { matches }
+        return { matches, placements, tournament: { status: 'completed', completedAt: FieldValue.serverTimestamp() } }
+    })
+
+const revertMatch = (tournamentId, matchId, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, ['in_progress', 'paused', 'completed'])
+        const { matches, wasFinal } = engine.revertMatch(state.matches, matchId)
+        if (!wasFinal || state.tournament.status !== 'completed') return { matches }
+        return { matches, placements: null, tournament: { status: 'in_progress', completedAt: null } }
+    })
 
 async function getPlayerTournamentHistory(uid, limit = 10, cursorId = null) {
     const pageSize = Math.min(Number(limit) || 10, 50)
@@ -395,23 +439,24 @@ async function getPlayerTournamentHistory(uid, limit = 10, cursorId = null) {
 }
 
 module.exports = {
-    createTournament,
-    getTournament,
+    getTournamentView,
     listTournaments,
-    listRegistrations,
-    registerForTournament,
-    withdrawFromTournament,
+    createTournament,
+    updateTournament,
+    register,
+    withdraw,
+    addPlayer,
+    addMockPlayers,
+    removePlayer,
+    setSeeds,
     generateBracket,
-    listMatches,
-    assignSlot,
-    addMockRegistrations,
-    removeRegistration,
     startTournament,
     pauseTournament,
     resumeTournament,
     cancelTournament,
-    reportMatchWinner,
-    revertMatchWinner,
-    updateTournamentDetails,
+    assignSlot,
+    swapPlayers,
+    reportMatch,
+    revertMatch,
     getPlayerTournamentHistory,
 }

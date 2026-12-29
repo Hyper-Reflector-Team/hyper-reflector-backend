@@ -37,7 +37,7 @@ async function resolveGravatar(email) {
     }
 }
 
-/** Saves the parts of a profile that belong to the player. Anything else they send is ignored. */
+/** Saves the parts of a profile that belong to the player. Anything else they send is ignored. Returns what changed. */
 async function updateOwnProfile(uid, data) {
     if (!data || typeof data !== 'object') throw new InvalidRequestError('invalid-user-data')
     const snapshot = await db.collection('users').where('uid', '==', uid).limit(1).get()
@@ -56,6 +56,7 @@ async function updateOwnProfile(uid, data) {
     if (data.gravEmail !== undefined) Object.assign(updates, await resolveGravatar(data.gravEmail))
 
     if (Object.keys(updates).length) await ref.update(updates)
+    return updates
 }
 
 module.exports = { updateOwnProfile, validateUserName }

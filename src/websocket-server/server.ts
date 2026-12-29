@@ -7,7 +7,7 @@ import {
     SIGNAL_PORT,
 } from './config';
 import { refreshProfile } from './services/profile';
-import { handleMessage, endGuestSession, endPlayerSession } from './message-handler';
+import { announceTournamentChange, handleMessage, endGuestSession, endPlayerSession } from './message-handler';
 import { connectedUsers, userLobby } from './state';
 import { AugmentedWebSocket, MessageContext, SignalMessage } from './types';
 import {
@@ -32,7 +32,12 @@ function readRequestBody(req: http.IncomingMessage): Promise<string> {
     });
 }
 
-async function handleProfileChanged(req: http.IncomingMessage, res: http.ServerResponse) {
+const internalEvents: Record<string, (body: any) => void> = {
+    '/internal/profile-changed': ({ uid }) => void refreshProfile(uid),
+    '/internal/tournament-changed': ({ tournamentId }) => announceTournamentChange(tournamentId),
+};
+
+async function handleInternalEvent(event: (body: any) => void, req: http.IncomingMessage, res: http.ServerResponse) {
     if (!hasServerSecret(req, serverInfo)) {
         res.statusCode = 403;
         res.end('Forbidden');
@@ -40,19 +45,19 @@ async function handleProfileChanged(req: http.IncomingMessage, res: http.ServerR
     }
 
     try {
-        const { uid } = JSON.parse(await readRequestBody(req));
-        void refreshProfile(uid);
+        event(JSON.parse(await readRequestBody(req)));
         res.end('ok');
     } catch (error) {
-        console.error('Failed to process a profile change', error);
+        console.error('Failed to process an internal event', req.url, error);
         res.statusCode = 400;
         res.end('Invalid payload');
     }
 }
 
 server.on('request', (req, res) => {
-    if (req.method === 'POST' && req.url === '/internal/profile-changed') {
-        void handleProfileChanged(req, res);
+    const event = req.method === 'POST' && internalEvents[req.url ?? ''];
+    if (event) {
+        void handleInternalEvent(event, req, res);
         return;
     }
 

@@ -17,7 +17,7 @@
     "test:crashes": "npx ts-node src/tests/crash-resistance-test.ts",
     "test:leaderboard": "node src/tests/leaderboard-test.js",
     "test:results": "node src/tests/match-results-test.js",
-    "test:tournament": "node src/tests/tournament-engine-test.js",
+    "test:tournament": "node src/tests/tournament-engine-test.js && node src/tests/tournament-routes-test.js",
     "test:holepunch": "cd src/util-servers && go test ./holepunch ./matchticket",
     "test:relay": "cd src/util-servers && go test ./spectate-relay",
     "test:signal": "npx ts-node src/tests/match-flow-test.ts --skip-emu --skip-punch",

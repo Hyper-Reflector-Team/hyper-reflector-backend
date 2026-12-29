@@ -22,11 +22,14 @@ const api = require('./firebaseCalls')
 const { getLeaderboard } = require('./leaderboard')
 const { reportMatchResult } = require('./matchResults')
 const { updateOwnProfile, validateUserName } = require('./profile')
-const { notifyProfileChanged } = require('./profileNotifier')
-const { registerTournamentRoutes } = require('./tournamentRoutes')
+const { notifyProfileChanged } = require('./socketNotifier')
+const { rememberPlayer } = require('./playerNames')
+const { allowWebsite, registerTournamentRoutes } = require('./tournamentRoutes')
 
 // Behind the reverse proxy, read player addresses from it so the rate limit counts each player separately.
 if (process.env.VNEW_TRUST_PROXY === '1') app.set('trust proxy', 'loopback')
+
+app.use(['/tournament', '/tournaments'], allowWebsite)
 
 app.use(express.json()) // for parsing application/json
 const apiLimiter = rateLimit({
@@ -84,8 +87,9 @@ app.post('/log-out-internal', withUser(async (req, res) => {
 
 //profile api
 app.post('/update-user-data', withUser(async (req, res, { uid }) => {
-    await updateOwnProfile(uid, req.body.userData)
+    const { userName } = await updateOwnProfile(uid, req.body.userData)
     res.json({ ok: true })
+    await rememberPlayer({ uid, userName })
     await notifyProfileChanged(uid)
 }))
 
@@ -96,6 +100,7 @@ app.post('/update-user-ping', async (req, res) => {
 
     try {
         await api.updateUserLocation(req.body.userData || {}, req.body.uid)
+        await rememberPlayer({ uid: req.body.uid, countryCode: req.body.userData?.countryCode })
         res.status(200).send('Updated')
     } catch (err) {
         console.error('Failed to update user ping from websocket server:', err)
@@ -177,6 +182,7 @@ app.post('/create-account', async (req, res) => {
         if (!decodedToken.email) return res.status(400).json({ error: 'email-required' })
         const name = validateUserName(req.body.name)
         await api.createAccount({ name, email: decodedToken.email }, decodedToken.uid)
+        await rememberPlayer({ uid: decodedToken.uid, userName: name })
         res.status(200).json({ created: true })
     } catch (err) {
         if (err instanceof InvalidRequestError) return sendError(req, res, err)

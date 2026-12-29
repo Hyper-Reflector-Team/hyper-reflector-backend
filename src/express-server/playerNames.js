@@ -1,0 +1,89 @@
+const { getFirestore } = require('firebase-admin/firestore')
+
+const db = getFirestore()
+const MAX_QUERY_LENGTH = 32
+const MAX_RESULTS = 8
+
+let loading = null
+
+/** Read from the database once, then kept up to date by rememberPlayer. */
+function loadPlayers() {
+    loading ??= db
+        .collection('users')
+        .select('uid', 'userName', 'countryCode')
+        .get()
+        .then((snapshot) => {
+            const players = new Map()
+            for (const doc of snapshot.docs) addPlayer(players, doc.data())
+            return players
+        })
+        .catch((error) => {
+            loading = null
+            throw error
+        })
+    return loading
+}
+
+function addPlayer(players, { uid, userName, countryCode }) {
+    if (!uid) return
+    const known = players.get(uid)
+    const name = userName ?? known?.userName
+    if (name) players.set(uid, { uid, userName: name, countryCode: countryCode ?? known?.countryCode ?? '' })
+}
+
+async function rememberPlayer(player) {
+    // A failed load is tried again by the next search, which then reads this change from the database.
+    const players = await loading?.catch(() => null)
+    if (players) addPlayer(players, player)
+}
+
+const simplify = (name) => name.toLowerCase().replace(/[\s_-]+/g, '')
+
+/** How many letters must be added, removed, replaced or swapped with a neighbour to turn one word into the other. */
+function editDistance(a, b) {
+    let previous = []
+    let current = Array.from({ length: b.length + 1 }, (_, i) => i)
+    for (let i = 1; i <= a.length; i++) {
+        const beforePrevious = previous
+        previous = current
+        current = [i]
+        for (let j = 1; j <= b.length; j++) {
+            const same = a[i - 1] === b[j - 1]
+            current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (same ? 0 : 1))
+            if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+                current[j] = Math.min(current[j], beforePrevious[j - 2] + 1)
+            }
+        }
+    }
+    return current[b.length]
+}
+
+/** Lower is better. Null means it does not match. */
+function matchScore(query, userName) {
+    const name = simplify(userName)
+    if (name === query) return 0
+    if (name.startsWith(query)) return 1
+    if (name.includes(query)) return 2
+    const allowed = query.length < 3 ? 0 : query.length < 6 ? 1 : 2
+    if (!allowed) return null
+    const parts = [name, ...userName.toLowerCase().split(/[\s_-]+/)]
+    const starts = parts.flatMap((part) => [-1, 0, 1].map((extra) => part.slice(0, query.length + extra)))
+    const distance = Math.min(...starts.map((start) => editDistance(query, start)))
+    return distance <= allowed ? 2 + distance : null
+}
+
+async function searchPlayers(text) {
+    const query = typeof text === 'string' ? simplify(text.slice(0, MAX_QUERY_LENGTH)) : ''
+    if (!query) return []
+    const found = []
+    for (const player of (await loadPlayers()).values()) {
+        const score = matchScore(query, player.userName)
+        if (score !== null) found.push({ player, score })
+    }
+    return found
+        .sort((a, b) => a.score - b.score || a.player.userName.length - b.player.userName.length || a.player.userName.localeCompare(b.player.userName))
+        .slice(0, MAX_RESULTS)
+        .map(({ player }) => player)
+}
+
+module.exports = { searchPlayers, rememberPlayer }

@@ -1,0 +1,282 @@
+require('./fixtures/stub-keys')
+const assert = require('assert')
+const Module = require('module')
+const express = require('express')
+const { createFirestore, FieldValue } = require('./fixtures/fake-firestore')
+
+const db = createFirestore()
+const notices = []
+const load = Module._load
+Module._load = function (request, ...rest) {
+    if (request === 'firebase-admin/firestore') return { getFirestore: () => db, FieldValue }
+    if (request === 'axios') return { post: async (url, body) => void notices.push([url.split('/internal/')[1], body]) }
+    if (request === 'firebase-admin/auth') {
+        return {
+            getAuth: () => ({
+                verifyIdToken: async (token) => {
+                    if (!token) throw new Error('invalid token')
+                    return { uid: token }
+                },
+            }),
+        }
+    }
+    return load.call(this, request, ...rest)
+}
+console.log = ((log) => (text, ...rest) => /^(PASS|FAIL)/.test(text) && log(text, ...rest))(console.log)
+
+const NAMES = { org: 'Organizer', kuro: 'Kuro', kuma: 'Kuma', umehara: 'Daigo Umehara', dash: 'the_real-Ken', p5: 'Five', p6: 'Six' }
+for (const [uid, userName] of Object.entries(NAMES)) {
+    db.seed(`users/${uid}@mail.test`, { uid, userName, userEmail: `${uid}@mail.test`, countryCode: 'JP', accountElo: 1300, pingLat: 5 })
+}
+const { allowWebsite, registerTournamentRoutes } = require('../express-server/tournamentRoutes')
+const { searchPlayers, rememberPlayer } = require('../express-server/playerNames')
+
+const app = express()
+app.use(['/tournament', '/tournaments'], allowWebsite)
+app.use(express.json())
+registerTournamentRoutes(app)
+let base
+
+const get = async (path) => {
+    const res = await fetch(base + path)
+    return { status: res.status, ...(await res.json()) }
+}
+const post = async (user, path, body = {}) => {
+    const res = await fetch(`${base}/tournament/${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: user, ...body }),
+    })
+    return { status: res.status, ...(await res.json()) }
+}
+const ok = async (request) => {
+    const result = await request
+    assert.strictEqual(result.status, 200, result.error)
+    return result
+}
+const refused = async (request, status, message) => {
+    const result = await request
+    assert.strictEqual(result.status, status, JSON.stringify(result))
+    assert.match(result.error, message)
+}
+
+async function setUp(format = 'single-elim', names = [], extra = {}) {
+    const { tournament } = await ok(post('org', 'create', { name: 'Cup', format, ...extra }))
+    const t = {
+        id: tournament.id,
+        as: (user, path, body) => post(user, path, { tournamentId: tournament.id, ...body }),
+        org: (path, body) => t.as('org', path, body),
+        view: () => ok(get(`/tournaments/${tournament.id}`)),
+        names: async () => (await t.view()).registrations.map((r) => r.userName),
+        uid: async (name) => (await t.view()).registrations.find((r) => r.userName === name).uid,
+        ready: async () => (await t.view()).matches.find((m) => m.status === 'ready'),
+    }
+    for (const name of names) await ok(t.org('add-player', { name }))
+    return t
+}
+const history = (uid, id) => db.read(`tournament-history/${uid}/entries/${id}`)
+
+const tests = {
+    async 'anyone can view tournaments, without private details'() {
+        const t = await setUp()
+        await ok(t.as('kuro', 'register'))
+        await ok(t.org('generate-bracket')).catch(() => {})
+        const view = await t.view()
+        assert.deepStrictEqual(Object.keys(view.registrations[0]).sort(), [
+            'accountElo', 'countryCode', 'isGuest', 'isMock', 'registeredAt', 'seed', 'uid', 'userName',
+        ])
+        const list = await ok(get('/tournaments?limit=5'))
+        assert.strictEqual(list.tournaments.find((x) => x.id === t.id).registrationCount, 1)
+        assert(!/mail\.test|pingLat/.test(JSON.stringify([view, list])))
+        await refused(get('/tournaments/missing'), 404, /not found/)
+        await refused(get('/tournaments/a%2Fb'), 404, /not found/)
+    },
+    async 'watching does not read the database again until something changes'() {
+        const t = await setUp('single-elim', ['A', 'B'])
+        await t.view()
+        await ok(get('/tournaments'))
+        db.reads = 0
+        for (let i = 0; i < 20; i++) await Promise.all([t.view(), get('/tournaments')])
+        assert.strictEqual(db.reads, 0)
+        await ok(t.org('add-player', { name: 'C' }))
+        assert.deepStrictEqual(await t.names(), ['A', 'B', 'C'])
+    },
+    async 'only the organizer can run a tournament, and nobody can when signed out'() {
+        const t = await setUp('single-elim', ['A', 'B', 'C', 'D'])
+        const before = JSON.stringify([...db.docs])
+        const actions = {
+            update: { name: 'Mine' }, 'add-player': { name: 'X' }, 'add-mock-players': { count: 2 }, 'remove-player': { uid: await t.uid('A') },
+            'set-seeds': { uids: [] }, 'generate-bracket': {}, start: {}, pause: {}, resume: {}, cancel: {},
+            'assign-slot': { matchId: 'w-r1-m1', slotNum: 1 }, 'swap-players': { uidA: 'a', uidB: 'b' },
+            'report-match': { matchId: 'w-r1-m1', winnerUid: 'a' }, 'revert-match': { matchId: 'w-r1-m1' },
+        }
+        for (const [path, body] of Object.entries(actions)) {
+            await refused(t.as('kuro', path, body), 403, /Only the organizer/)
+            await refused(t.as('', path, body), 403, /unauthorized/)
+        }
+        for (const path of ['create', 'register', 'withdraw', 'search-players']) await refused(t.as('', path), 403, /unauthorized/)
+        assert.strictEqual(JSON.stringify([...db.docs]), before)
+    },
+    async 'manual seeds decide the bracket, also after it was made'() {
+        const t = await setUp('single-elim', ['A', 'B', 'C', 'D', 'E'])
+        const uids = Object.fromEntries((await t.view()).registrations.map((r) => [r.userName, r.uid]))
+        const seed = (order) => t.org('set-seeds', { uids: [...order].map((name) => uids[name]) })
+        await ok(seed('EDCBA'))
+        assert.deepStrictEqual(await t.names(), ['E', 'D', 'C', 'B', 'A'])
+        await ok(t.org('generate-bracket'))
+        const firstRound = async () =>
+            (await t.view()).matches
+                .filter((m) => m.round === 1)
+                .sort((a, b) => a.matchIndex - b.matchIndex)
+                .map((m) => `${m.slot1.userName ?? '-'}${m.slot2.userName ?? '-'}`)
+        assert.deepStrictEqual(await firstRound(), ['E-', 'BA', 'D-', 'C-'])
+        await ok(seed('ABCDE'))
+        assert.deepStrictEqual(await firstRound(), ['A-', 'DE', 'B-', 'C-'])
+        assert.deepStrictEqual((await t.view()).registrations.map((r) => r.seed), [1, 2, 3, 4, 5])
+        await ok(t.org('start'))
+        await refused(seed('EDCBA'), 400, /in progress/)
+    },
+    async 'a seed order that is out of date still keeps everyone'() {
+        const t = await setUp('single-elim', ['A', 'B', 'C'])
+        const b = await t.uid('B')
+        await ok(t.org('set-seeds', { uids: [b, b, 'left-already', null, { a: 1 }] }))
+        assert.deepStrictEqual(await t.names(), ['B', 'A', 'C'])
+        await ok(t.org('add-player', { name: 'Late' }))
+        assert.deepStrictEqual(await t.names(), ['B', 'A', 'C', 'Late'])
+        await refused(t.org('set-seeds', { uids: 'abc' }), 400, /must be a list/)
+    },
+    async 'fewer players leave no matches behind'() {
+        const t = await setUp('double-elim', ['A', 'B', 'C', 'D', 'E'])
+        await ok(t.org('generate-bracket'))
+        await ok(t.org('remove-player', { uid: await t.uid('E') }))
+        const { matches } = await t.view()
+        assert.strictEqual(matches.length, 6)
+        assert(matches.every((m) => m.slot1?.userName !== 'E' && m.slot2?.userName !== 'E'))
+        await ok(t.org('remove-player', { uid: await t.uid('D') }))
+        await refused(t.org('remove-player', { uid: await t.uid('C') }), 400, /at least 3/)
+        assert.strictEqual((await t.view()).registrations.length, 3)
+    },
+    async 'adding accounts and guests'() {
+        const t = await setUp('single-elim', [], { maxParticipants: 3 })
+        await ok(t.org('add-player', { uid: 'kuro' }))
+        const [kuro] = (await t.view()).registrations
+        assert.deepStrictEqual([kuro.userName, kuro.countryCode, kuro.accountElo, kuro.isGuest], ['Kuro', 'JP', 1300, false])
+        await refused(t.org('add-player', { uid: 'kuro' }), 400, /already in/)
+        await refused(t.as('kuro', 'register'), 400, /Already registered/)
+        await refused(t.org('add-player', { uid: 'nobody' }), 404, /User not found/)
+        for (const name of ['', '  ', undefined]) await refused(t.org('add-player', { name }), 400, /Enter a player name/)
+        await refused(t.org('add-player', { name: 'x'.repeat(33) }), 400, /up to 32/)
+        await refused(t.org('add-player', { name: { a: 1 } }), 400, /up to 32/)
+        await ok(t.org('add-player', { name: ' Walk-in ' }))
+        await refused(t.org('add-player', { name: 'walk-IN' }), 400, /already in/)
+        await ok(t.org('add-player', { name: 'Third' }))
+        await refused(t.org('add-player', { name: 'Fourth' }), 400, /full/)
+        await refused(t.as('kuma', 'register'), 400, /full/)
+        await refused(t.org('update', { maxParticipants: 2 }), 400, /lower than/)
+        await ok(t.as('kuro', 'withdraw'))
+        assert.deepStrictEqual(await t.names(), ['Walk-in', 'Third'])
+        await ok(t.org('generate-bracket'))
+        await refused(t.as('kuro', 'register'), 400, /seeding/)
+    },
+    async 'mock players stop at the limit'() {
+        const t = await setUp('round-robin')
+        await ok(t.org('add-mock-players', { count: 60 }))
+        assert.strictEqual((await t.view()).registrations.length, 24)
+        await refused(t.org('add-mock-players', { count: 1 }), 400, /full/)
+        await ok(t.org('start'))
+        assert.strictEqual((await t.view()).matches.length, 276)
+    },
+    async 'players can sign up at the same time without passing the limit'() {
+        const t = await setUp('single-elim', [], { maxParticipants: 2 })
+        const results = await Promise.all(['kuro', 'kuma', 'umehara', 'dash'].map((uid) => t.as(uid, 'register')))
+        assert.strictEqual(results.filter((r) => r.status === 200).length, 2)
+        assert.strictEqual((await t.view()).registrations.length, 2)
+    },
+    async 'swapping players, and playing every format to the end'() {
+        for (const format of ['single-elim', 'double-elim', 'round-robin']) {
+            const t = await setUp(format, ['Guest'])
+            for (const uid of ['kuro', 'kuma', 'umehara', 'p5']) await ok(t.as(uid, 'register'))
+            await ok(t.org('start'))
+            await ok(t.org('swap-players', { uidA: 'kuro', uidB: 'p5' }))
+            const first = await t.ready()
+            await refused(t.org('report-match', { matchId: first.id, winnerUid: 'dash' }), 400, /not a participant/)
+            await ok(t.org('report-match', { matchId: first.id, winnerUid: first.slot1.uid }))
+            await refused(t.org('swap-players', { uidA: first.slot1.uid, uidB: 'dash' }), 400, /in the bracket/)
+            await ok(t.org('revert-match', { matchId: first.id }))
+            let last
+            for (let match = await t.ready(); match; match = await t.ready()) {
+                last = match.id
+                await ok(t.org('report-match', { matchId: match.id, winnerUid: match.slot2.uid }))
+            }
+            assert.strictEqual((await t.view()).tournament.status, 'completed')
+            assert.strictEqual(history('kuro', t.id).participantCount, 5)
+            assert.strictEqual([...db.docs.keys()].filter((key) => key.endsWith(`/entries/${t.id}`)).length, 4)
+            await ok(t.org('revert-match', { matchId: last }))
+            assert.strictEqual((await t.view()).tournament.status, 'in_progress')
+            assert.strictEqual(history('kuro', t.id), undefined)
+        }
+    },
+    async 'details are checked'() {
+        const create = (details) => post('org', 'create', { name: 'Cup', format: 'single-elim', ...details })
+        await refused(create({ name: ' ' }), 400, /name is required/)
+        await refused(create({ name: undefined }), 400, /name is required/)
+        await refused(create({ name: 'x'.repeat(49) }), 400, /up to 48/)
+        await refused(create({ description: 'x'.repeat(201) }), 400, /up to 200/)
+        await refused(create({ format: 'constructor' }), 400, /Unknown format/)
+        await refused(create({ startDate: 'soon' }), 400, /not a date/)
+        await refused(create({ startDate: '2001-01-01T00:00:00Z' }), 400, /in the future/)
+        for (const maxParticipants of [1, 257, 2.5, '8']) await refused(create({ maxParticipants }), 400, /from 2 to 256/)
+        const t = await setUp()
+        await ok(t.org('update', { name: 'New', status: 'completed', organizerUid: 'kuro' }))
+        const { tournament } = await t.view()
+        assert.deepStrictEqual([tournament.name, tournament.status, tournament.organizerUid], ['New', 'registration_open', 'org'])
+    },
+    async 'every change is announced to open apps, refused ones are not'() {
+        const t = await setUp()
+        notices.length = 0
+        await ok(t.as('kuro', 'register'))
+        await refused(t.as('kuro', 'register'), 400, /Already/)
+        assert.deepStrictEqual(notices, [['tournament-changed', { tournamentId: t.id }]])
+    },
+    async 'searching finds near misses'() {
+        const search = async (query) => (await ok(post('org', 'search-players', { query }))).players.map((p) => p.userName)
+        assert.strictEqual((await search('kuor'))[0], 'Kuro')
+        assert.deepStrictEqual(await search('KU'), ['Kuma', 'Kuro'])
+        assert.deepStrictEqual(await search('umehra'), ['Daigo Umehara'])
+        assert.deepStrictEqual(await search('daigoumehra'), ['Daigo Umehara'])
+        assert.deepStrictEqual(await search('real ken'), ['the_real-Ken'])
+        for (const query of ['', ' ', 'zzzz', null, 5, {}, ['kuro']]) assert.deepStrictEqual(await search(query), [])
+        assert.deepStrictEqual(Object.keys((await searchPlayers('kuro'))[0]).sort(), ['countryCode', 'uid', 'userName'])
+        await rememberPlayer({ uid: 'kuro', userName: 'Shiro' })
+        await rememberPlayer({ uid: 'new', userName: 'Newcomer' })
+        await rememberPlayer({ uid: 'new', countryCode: 'FR' })
+        assert.deepStrictEqual(await search('shrio'), ['Shiro'])
+        assert.deepStrictEqual(await searchPlayers('newcomer'), [{ uid: 'new', userName: 'Newcomer', countryCode: 'FR' }])
+        db.reads = 0
+        await search('kuma')
+        assert.strictEqual(db.reads, 0)
+    },
+    async 'only the website may call from a browser'() {
+        const preflight = (origin, path = '/tournament/create') => fetch(base + path, { method: 'OPTIONS', headers: { Origin: origin } })
+        const allowed = await preflight('https://hyper-reflector.com')
+        assert.strictEqual(allowed.status, 204)
+        assert.strictEqual(allowed.headers.get('access-control-allow-origin'), 'https://hyper-reflector.com')
+        assert.strictEqual((await preflight('https://evil.test')).headers.get('access-control-allow-origin'), null)
+        assert.strictEqual((await preflight('https://hyper-reflector.com', '/other')).headers.get('access-control-allow-origin'), null)
+    },
+}
+
+const server = app.listen(0, async () => {
+    base = `http://127.0.0.1:${server.address().port}`
+    let failures = 0
+    for (const [name, run] of Object.entries(tests)) {
+        try {
+            await run()
+            console.log(`PASS  ${name}`)
+        } catch (error) {
+            failures++
+            console.log(`FAIL  ${name}\n      ${error.stack}`)
+        }
+    }
+    process.exit(failures ? 1 : 0)
+})

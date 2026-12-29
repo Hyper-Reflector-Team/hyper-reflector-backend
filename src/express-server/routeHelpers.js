@@ -1,9 +1,14 @@
 const { getAuth } = require('firebase-admin/auth')
 
-class InvalidRequestError extends Error {}
+class InvalidRequestError extends Error {
+    constructor(message, status = 400) {
+        super(message)
+        this.status = status
+    }
+}
 
 function sendError(req, res, err) {
-    if (err instanceof InvalidRequestError) return res.status(400).json({ error: err.message })
+    if (err instanceof InvalidRequestError) return res.status(err.status).json({ error: err.message })
     console.error(`${req.path} failed`, err)
     res.status(500).json({ error: 'Server error' })
 }

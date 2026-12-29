@@ -1,6 +1,6 @@
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
 const { getCharacterByCode, parseMatchData } = require('./data')
-const { notifyProfileChanged } = require('./profileNotifier')
+const { notifyProfileChanged } = require('./socketNotifier')
 const { InvalidRequestError } = require('./routeHelpers')
 const { calculateNewElo } = require('./utils')
 const { requireMatchSecret, verifyMatchTicket } = require('../shared/match-ticket')

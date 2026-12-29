@@ -214,7 +214,17 @@ async function testImpersonation() {
 
     send(victim, { type: 'tournament-subscribe', tournamentId: 't1', uid: victim.uid });
     send(evilAgain, { type: 'tournament-unsubscribe', tournamentId: 't1', uid: victim.uid });
-    send(friend, { type: 'tournament-changed', tournamentId: 't1', uid: friend.uid });
+    send(evilAgain, { type: 'tournament-changed', tournamentId: 't1', uid: friend.uid });
+    await sleep(SETTLE_MS);
+    check("players can't announce tournament changes", ofType(victim, 'tournament-changed').length === 0);
+    const announce = (secret: string) =>
+        fetch(`http://127.0.0.1:${PORT}/internal/tournament-changed`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${secret}` },
+            body: JSON.stringify({ tournamentId: 't1' }),
+        });
+    check('announcing a tournament change needs the server secret', (await announce('wrong')).status === 403);
+    await announce('stub-secret');
     await sleep(SETTLE_MS);
     check("someone else can't be unsubscribed from a tournament", ofType(victim, 'tournament-changed').length === 1);
     await closeAll();

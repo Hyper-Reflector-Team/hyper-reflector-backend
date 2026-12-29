@@ -113,8 +113,8 @@ function sendToUser(uid: string, payload: unknown) {
 
 // Tournament viewer relay — pure pub/sub, no tournament data touches this file.
 // Actual tournament state lives in Firestore, written only via the Express
-// /tournament/* routes; this just tells other viewers of the same tournament
-// to go refetch it.
+// /tournament/* routes. Express reports each change here, and everyone who has
+// that tournament open is told to load it again.
 function handleTournamentSubscribe(uid: string, message: Extract<SignalMessage, { type: 'tournament-subscribe' }>) {
     if (!message.tournamentId) return;
     let subs = tournamentSubscriptions.get(message.tournamentId);
@@ -133,13 +133,9 @@ function handleTournamentUnsubscribe(uid: string, message: Extract<SignalMessage
     if (subs.size === 0) tournamentSubscriptions.delete(message.tournamentId);
 }
 
-function handleTournamentChanged(uid: string, message: Extract<SignalMessage, { type: 'tournament-changed' }>) {
-    if (!message.tournamentId) return;
-    const subs = tournamentSubscriptions.get(message.tournamentId);
-    if (!subs) return;
-    for (const viewerUid of subs) {
-        if (viewerUid === uid) continue; // the sender already has the fresh state locally
-        sendToUser(viewerUid, { type: 'tournament-changed', tournamentId: message.tournamentId });
+export function announceTournamentChange(tournamentId: string) {
+    for (const uid of tournamentSubscriptions.get(tournamentId) ?? []) {
+        sendToUser(uid, { type: 'tournament-changed', tournamentId });
     }
 }
 
@@ -359,9 +355,6 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
             break;
         case 'tournament-unsubscribe':
             handleTournamentUnsubscribe(uid, message);
-            break;
-        case 'tournament-changed':
-            handleTournamentChanged(uid, message);
             break;
         default:
             ctx.logger.warn('Unhandled message type', message);
