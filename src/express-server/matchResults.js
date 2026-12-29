@@ -138,7 +138,14 @@ function writeRatings(transaction, report, userDocs, streakDocs) {
         const winStreak = won ? (streak.current || 0) + 1 : 0
         const longestWinStreak = Math.max(winStreak, streak.longest || 0)
 
-        transaction.update(userDocs[slot].ref, { accountElo, winStreak, longestWinStreak })
+        transaction.update(userDocs[slot].ref, {
+            accountElo,
+            winStreak,
+            longestWinStreak,
+            // Copies of the player-stats totals, so the leaderboard only has to read profiles.
+            totalGames: FieldValue.increment(1),
+            totalWins: FieldValue.increment(won ? 1 : 0),
+        })
         transaction.set(
             streakDocs[slot].ref,
             { current: winStreak, longest: longestWinStreak, lastResult: won ? 'win' : 'loss', updatedAt: Date.now() },

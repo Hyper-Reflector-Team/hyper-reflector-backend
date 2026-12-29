@@ -191,6 +191,8 @@ async function createAccount({ name, email }, token) {
             userProfilePic: null,
             uid: token,
             accountElo: 1200,
+            totalWins: 0,
+            totalGames: 0,
             createdAt: Date.now(),
         })
         await db.collection('player-stats').doc(token).set({
@@ -434,66 +436,6 @@ async function searchUsers(query = '', limit = 25, cursorName = null) {
     }
 }
 
-async function getLeaderboard(sortBy = 'elo', limit = 25, cursorValue = null) {
-    const pageSize = Math.min(Number(limit) || 25, 50)
-    const offset = cursorValue !== null && cursorValue !== undefined ? Number(cursorValue) : 0
-
-    if (sortBy === 'wins') {
-        const [statsSnapshot, usersSnapshot] = await Promise.all([
-            db.collection('player-stats').get(),
-            usersRef.get(),
-        ])
-
-        const statsMap = new Map()
-        for (const doc of statsSnapshot.docs) {
-            statsMap.set(doc.id, doc.data())
-        }
-
-        const allEntries = []
-        for (const doc of usersSnapshot.docs) {
-            const user = toPublicProfile(sanitizeUserRecord(doc.data()))
-            if (!user) continue
-            const stats = statsMap.get(user.uid) || {}
-            allEntries.push({
-                user,
-                stats: {
-                    totalWins: stats.totalWins || 0,
-                    totalLosses: stats.totalLosses || 0,
-                    totalGames: stats.totalGames || 0,
-                },
-                _sort: stats.totalWins || 0,
-            })
-        }
-
-        allEntries.sort((a, b) => b._sort - a._sort)
-        const page = allEntries.slice(offset, offset + pageSize)
-        return {
-            entries: page.map(({ user, stats }) => ({ user, stats })),
-            nextCursor: offset + pageSize < allEntries.length ? offset + pageSize : null,
-        }
-    }
-
-    const usersSnapshot = await usersRef.get()
-    const allEntries = []
-    for (const doc of usersSnapshot.docs) {
-        const user = toPublicProfile(sanitizeUserRecord(doc.data()))
-        if (!user) continue
-        allEntries.push({
-            user,
-            stats: { accountElo: doc.get('accountElo') ?? 1200 },
-            _sort: doc.get('accountElo') ?? 1200,
-        })
-    }
-
-    allEntries.sort((a, b) => b._sort - a._sort)
-    const page = allEntries.slice(offset, offset + pageSize)
-    return {
-        entries: page.map(({ user, stats }) => ({ user, stats })),
-        nextCursor: offset + pageSize < allEntries.length ? offset + pageSize : null,
-    }
-}
-
-
 async function getUserMatches(uid, limit = 10, lastMatchId = null, firstMatchId = null) {
     if (!uid) return null
 
@@ -548,7 +490,8 @@ module.exports = {
     fetchLoggedInUser,
     addLoggedInUser,
     searchUsers,
-    getLeaderboard,
+    sanitizeUserRecord,
+    toPublicProfile,
     createTitleFlair,
     assignTitleFlair,
     isAdminUser,

@@ -24,9 +24,10 @@ function merge(current, value) {
 function createFirestore() {
     const docs = new Map()
     let queue = Promise.resolve()
-    const db = { docs, failNextCommit: false, seed: (path, data) => docs.set(path, data), read: (path) => docs.get(path) }
+    const db = { docs, failNextCommit: false, reads: 0, seed: (path, data) => docs.set(path, data), read: (path) => docs.get(path) }
 
     const snapshot = (path) => ({
+        id: path.split('/').pop(),
         exists: docs.has(path),
         data: () => structuredClone(docs.get(path)),
         ref: docRef(path),
@@ -42,15 +43,34 @@ function createFirestore() {
             if (typeof id !== 'string' || !id || id.includes('/')) throw new Error(`invalid document id ${id}`)
             return docRef(`${path}/${id}`)
         },
-        where: (key, _operator, value) => ({
-            limit: (count) => ({
-                get: () => {
-                    const found = [...docs.keys()].filter((id) => id.startsWith(`${path}/`) && docs.get(id)[key] === value)
-                    return { empty: !found.length, docs: found.slice(0, count).map(snapshot) }
-                },
-            }),
-        }),
+        ...query(path),
     })
+
+    // Like Firestore: sorting leaves out documents without the field, and ties are broken by document name.
+    const query = (path, { filters = [], order = null, after = null, count = Infinity } = {}) => {
+        const refine = (change) => query(path, { filters, order, after, count, ...change })
+        const matches = (data) =>
+            filters.every(([key, operator, value]) => (operator === 'in' ? value.includes(data[key]) : data[key] === value))
+        const compare = (a, b) => {
+            if (a === b) return 0
+            const [left, right] = [docs.get(a)[order], docs.get(b)[order]]
+            return left === right ? (a < b ? 1 : -1) : right - left
+        }
+        return {
+            where: (...filter) => refine({ filters: [...filters, filter] }),
+            orderBy: (key) => refine({ order: key }),
+            startAfter: (doc) => refine({ after: doc.ref.path }),
+            limit: (limit) => refine({ count: limit }),
+            get: async () => {
+                let found = [...docs.keys()].filter((id) => id.startsWith(`${path}/`) && matches(docs.get(id)))
+                if (order) found = found.filter((id) => docs.get(id)[order] !== undefined).sort(compare)
+                if (after) found = found.filter((id) => compare(after, id) < 0)
+                found = found.slice(0, count)
+                db.reads += found.length
+                return { empty: !found.length, docs: found.map(snapshot) }
+            },
+        }
+    }
 
     async function run(work) {
         const writes = []

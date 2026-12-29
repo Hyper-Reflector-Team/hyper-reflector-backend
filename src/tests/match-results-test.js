@@ -46,6 +46,10 @@ function assertCounted(games) {
     const [first, second] = ['p1', 'p2'].map((uid) => db.read(`player-stats/${uid}`))
     assert.strictEqual(first?.totalGames ?? 0, games)
     assert.strictEqual(second?.totalGames ?? 0, games)
+    for (const [uid, stats] of [['p1', first], ['p2', second]]) {
+        const user = db.read(`users/doc-${uid}`)
+        assert.deepStrictEqual([user.totalGames ?? 0, user.totalWins ?? 0], [stats?.totalGames ?? 0, stats?.totalWins ?? 0])
+    }
     assert.strictEqual(db.read('global-stats/global-match-stats')?.globalNumberOfMatches ?? 0, games)
 }
 
