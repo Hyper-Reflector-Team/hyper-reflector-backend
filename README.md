@@ -25,6 +25,16 @@ The servers refuse to start when a secret they need is missing.
 The hole puncher reads MATCH_SECRET from its environment. `npm run holepuncher` passes it along from keys/server.ts;
 if you run a compiled binary instead, set MATCH_SECRET to the same value yourself.
 
+On the live server, run compiled code instead of the npm scripts, which use far more memory:
+
+```
+npm run build
+pm2 start ecosystem.config.js
+pm2 save
+```
+
+After pulling new code, run `npm run build` again and then `pm2 restart express sockets holepuncher spectate-relay`.
+
 If a reverse proxy sits in front of the websocket server, start it with VNEW_TRUST_PROXY=1 so it reads player addresses from
 x-forwarded-for. Leave it unset otherwise, because players can fake that header.
 

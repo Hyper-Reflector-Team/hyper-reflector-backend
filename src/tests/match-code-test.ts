@@ -242,7 +242,7 @@ async function testHolePunch() {
 
 async function startServer(port: number, env: Record<string, string> = {}): Promise<ChildProcess> {
     const fixtures = ['stub-keys.js', 'stub-login.js'].flatMap((file) => ['-r', path.join(__dirname, 'fixtures', file)]);
-    const entry = path.join(__dirname, '../websocket-server/server.ts');
+    const entry = process.env.TEST_SERVER_ENTRY ?? path.join(__dirname, '../websocket-server/server.ts');
     const child = spawn(process.execPath, ['-r', 'ts-node/register/transpile-only', ...fixtures, entry], {
         env: { ...process.env, VNEW_SIGNAL_PORT: String(port), ...env },
         stdio: ['ignore', 'pipe', 'pipe'],

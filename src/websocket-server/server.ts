@@ -15,7 +15,7 @@ import {
     broadcastLobbyCounts,
 } from './services/lobby';
 
-const serverInfo = require('../../keys/server');
+const serverInfo = require('../../keys/server.ts');
 const { hasServerSecret, requireServerSecret } = require('../shared/server-secret');
 
 requireServerSecret(serverInfo);

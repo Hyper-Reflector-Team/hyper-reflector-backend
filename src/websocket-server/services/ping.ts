@@ -8,7 +8,7 @@ import { ConnectedUser, EstimatePingUsersPayload, MessageContext } from '../type
 import { broadcastUserList, syncUserToLobby } from './lobby';
 import { DEFAULT_LOBBY_ID, TRUST_PROXY } from '../config';
 
-const serverInfo = require('../../../keys/server');
+const serverInfo = require('../../../keys/server.ts');
 
 export function extractClientIp(req: IncomingMessage) {
     const forwarded = TRUST_PROXY ? req.headers['x-forwarded-for'] : undefined;

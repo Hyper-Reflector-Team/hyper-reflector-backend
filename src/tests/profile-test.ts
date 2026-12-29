@@ -173,7 +173,7 @@ async function startServer(): Promise<ChildProcess> {
     const apiPort = String((api.address() as net.AddressInfo).port);
     const child = spawn(
         process.execPath,
-        ['-r', 'ts-node/register/transpile-only', ...fixtures, path.join(__dirname, '../websocket-server/server.ts')],
+        ['-r', 'ts-node/register/transpile-only', ...fixtures, process.env.TEST_SERVER_ENTRY ?? path.join(__dirname, '../websocket-server/server.ts')],
         { env: { ...process.env, VNEW_SIGNAL_PORT: String(PORT), TEST_KEYS_API_PORT: apiPort }, stdio: ['ignore', 'pipe', 'pipe'] }
     );
     let output = '';

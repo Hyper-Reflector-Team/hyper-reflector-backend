@@ -4,7 +4,7 @@ import net from 'net';
 import path from 'path';
 import WebSocket from 'ws';
 
-const SERVER_ENTRY = path.join(__dirname, '../websocket-server/server.ts');
+const SERVER_ENTRY = process.env.TEST_SERVER_ENTRY ?? path.join(__dirname, '../websocket-server/server.ts');
 const API_FIXTURE = path.join(__dirname, 'fixtures/api-server.js');
 const KEYS_FIXTURE = path.join(__dirname, 'fixtures/stub-keys.js');
 const LOGIN_FIXTURE = path.join(__dirname, 'fixtures/stub-login.js');

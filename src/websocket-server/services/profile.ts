@@ -4,7 +4,7 @@ import { connectedUsers, lobbies, rankQueue } from '../state';
 import { ConnectedUser } from '../types';
 import { broadcastUserListForUser } from './lobby';
 
-const serverInfo = require('../../../keys/server');
+const serverInfo = require('../../../keys/server.ts');
 
 const REQUEST_TIMEOUT_MS = 3000;
 const FIRST_RETRY_MS = 2000;

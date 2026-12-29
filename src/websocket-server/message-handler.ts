@@ -36,7 +36,7 @@ import {
     recordChallenge,
 } from './services/challenges';
 
-const serverInfo = require('../../keys/server');
+const serverInfo = require('../../keys/server.ts');
 const { createMatchTicket, requireMatchSecret } = require('../shared/match-ticket');
 
 const MATCH_SECRET = requireMatchSecret(serverInfo);

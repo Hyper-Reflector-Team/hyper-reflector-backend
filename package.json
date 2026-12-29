@@ -4,6 +4,7 @@
   "description": "backend stuff for hyper-reflector",
   "main": "index.js",
   "scripts": {
+    "build": "tsc -p tsconfig.build.json && cd src/util-servers && go build -buildvcs=false -o ../../bin/ ./holepunch ./spectate-relay",
     "express": "node src/express-server/v2Express.js",
     "sockets": "npx ts-node src/websocket-server/server.ts",
     "sockets:test": "npx ts-node -r ./src/tests/fixtures/stub-login.js src/websocket-server/server.ts",
