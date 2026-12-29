@@ -400,13 +400,8 @@ const assignSlot = (tournamentId, { matchId, slotNum, uid }, organizerUid) =>
         if (slotNum !== 1 && slotNum !== 2) refuse('slotNum must be 1 or 2')
         const player = uid ? state.registrations.find((r) => r.uid === uid) : null
         if (player === undefined) refuse('Player not found', 404)
-        return { matches: engine.assignSlot(state.matches, matchId, slotNum, player).matches }
-    })
-
-const swapPlayers = (tournamentId, uidA, uidB, organizerUid) =>
-    changeAsOrganizer(tournamentId, organizerUid, (state) => {
-        requireStatus(state, NOT_FINISHED)
-        return { matches: engine.swapPlayers(state.matches, uidA, uidB).matches }
+        const canReport = state.tournament.status === 'in_progress'
+        return { matches: engine.assignSlot(state.matches, matchId, slotNum, player, canReport).matches }
     })
 
 const reportMatch = (tournamentId, matchId, winnerUid, organizerUid) =>
@@ -455,7 +450,6 @@ module.exports = {
     resumeTournament,
     cancelTournament,
     assignSlot,
-    swapPlayers,
     reportMatch,
     revertMatch,
     getPlayerTournamentHistory,

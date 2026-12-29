@@ -107,7 +107,7 @@ const tests = {
         const actions = {
             update: { name: 'Mine' }, 'add-player': { name: 'X' }, 'add-mock-players': { count: 2 }, 'remove-player': { uid: await t.uid('A') },
             'set-seeds': { uids: [] }, 'generate-bracket': {}, start: {}, pause: {}, resume: {}, cancel: {},
-            'assign-slot': { matchId: 'w-r1-m1', slotNum: 1 }, 'swap-players': { uidA: 'a', uidB: 'b' },
+            'assign-slot': { matchId: 'w-r1-m1', slotNum: 1 },
             'report-match': { matchId: 'w-r1-m1', winnerUid: 'a' }, 'revert-match': { matchId: 'w-r1-m1' },
         }
         for (const [path, body] of Object.entries(actions)) {
@@ -197,11 +197,15 @@ const tests = {
             const t = await setUp(format, ['Guest'])
             for (const uid of ['kuro', 'kuma', 'umehara', 'p5']) await ok(t.as(uid, 'register'))
             await ok(t.org('start'))
-            await ok(t.org('swap-players', { uidA: 'kuro', uidB: 'p5' }))
             const first = await t.ready()
+            if (format !== 'round-robin') {
+                const other = ['kuro', 'p5'].find((uid) => uid !== first.slot1.uid)
+                await ok(t.org('assign-slot', { matchId: first.id, slotNum: 1, uid: other }))
+                await ok(t.org('assign-slot', { matchId: first.id, slotNum: 1, uid: first.slot1.uid }))
+            }
             await refused(t.org('report-match', { matchId: first.id, winnerUid: 'dash' }), 400, /not a participant/)
             await ok(t.org('report-match', { matchId: first.id, winnerUid: first.slot1.uid }))
-            await refused(t.org('swap-players', { uidA: first.slot1.uid, uidB: 'dash' }), 400, /in the bracket/)
+            await refused(t.org('assign-slot', { matchId: first.id, slotNum: 1, uid: 'dash' }), 404, /Player not found/)
             await ok(t.org('revert-match', { matchId: first.id }))
             let last
             for (let match = await t.ready(); match; match = await t.ready()) {

@@ -6,7 +6,6 @@ const find = (matches, id) => matches.find((m) => m.id === id)
 const pick = (list) => list[Math.floor(Math.random() * list.length)]
 const uidsIn = (match) => [match.slot1?.uid, match.slot2?.uid].filter(Boolean)
 const firstRound = (matches) => matches.filter((m) => m.bracketType === 'winners' && m.round === 1)
-const firstRoundUids = (matches) => firstRound(matches).flatMap(uidsIn).sort()
 const everySize = { 'single-elim': [2, 33], 'double-elim': [3, 33], 'round-robin': [2, 12] }
 
 function playOut(matches, onReport = () => {}) {
@@ -109,69 +108,98 @@ const tests = {
         }
         assert.throws(() => engine.generateBracket(players(4), 'swiss'), /Unknown format/)
     },
-    'players can be swapped until they play, including those with a bye'() {
+    'anyone still in can be moved anywhere, and the bracket still works out'() {
         for (const format of ['single-elim', 'double-elim']) {
             for (let count = 3; count <= 17; count++) {
-                let { matches } = engine.generateBracket(players(count), format)
-                const before = matches
-                for (let i = 0; i < 6; i++) {
-                    const [a, b] = [pick(players(count)).uid, pick(players(count)).uid]
-                    const place = firstRound(matches).findIndex((m) => uidsIn(m).includes(a))
-                    matches = engine.swapPlayers(matches, a, b).matches
-                    assert(uidsIn(firstRound(matches)[place]).includes(b))
-                    assert.deepStrictEqual(firstRoundUids(matches), firstRoundUids(before))
-                }
-                playOut(matches)
-            }
-        }
-        const { matches } = engine.generateBracket(players(5), 'single-elim')
-        const swapped = engine.swapPlayers(matches, 'p1', 'p5').matches
-        assert.strictEqual(find(swapped, 'w-r1-m1').winnerUid, 'p5')
-        assert.strictEqual(find(swapped, 'w-r2-m1').slot1.uid, 'p5')
-        const played = engine.advanceMatch(swapped, 'w-r1-m2', 'p1').matches
-        assert.throws(() => engine.swapPlayers(played, 'p1', 'p2'), /already played/)
-        assert.throws(() => engine.swapPlayers(played, 'p2', 'p4'), /already played/)
-        assert.throws(() => engine.swapPlayers(played, 'p2', 'nobody'), /in the bracket/)
-        assert.throws(() => engine.swapPlayers(played, 'p2', null), /in the bracket/)
-        engine.swapPlayers(played, 'p2', 'p5')
-    },
-    'assigning a seeded player swaps the two slots'() {
-        for (const format of ['single-elim', 'double-elim']) {
-            for (const count of [6, 8]) {
-                for (let run = 0; run < 50; run++) {
+                for (let run = 0; run < 12; run++) {
                     let { matches } = engine.generateBracket(players(count), format)
-                    for (let swap = 0; swap < 5; swap++) {
-                        const match = pick(firstRound(matches))
-                        const slotNum = pick([1, 2].filter((n) => match[`slot${n}`].uid))
-                        const player = pick(players(count))
-                        matches = engine.assignSlot(matches, match.id, slotNum, player).matches
-                        assert.strictEqual(find(matches, match.id)[`slot${slotNum}`].uid, player.uid)
-                        assert.deepStrictEqual(firstRoundUids(matches), players(count).map((p) => p.uid).sort())
+                    for (let step = 0; step < 40; step++) {
+                        const before = structuredClone(matches)
+                        const match = pick(matches)
+                        try {
+                            const slotNum = pick([1, 2])
+                            const player = pick(players(count))
+                            matches = engine.assignSlot(matches, match.id, slotNum, player).matches
+                            assert.strictEqual(find(matches, match.id)[`slot${slotNum}`].uid, player.uid)
+                        } catch (error) {
+                            if (error.constructor !== Error) throw error
+                        }
+                        const ready = matches.filter((m) => m.status === 'ready')
+                        if (step % 4 === 0 && ready.length > 1) {
+                            const next = pick(ready)
+                            const result = engine.advanceMatch(matches, next.id, pick(uidsIn(next)))
+                            if (result.completed) break
+                            assert.deepStrictEqual(engine.revertMatch(result.matches, next.id).matches, matches)
+                            matches = result.matches
+                        }
+                        const waiting = matches.filter((m) => m.status === 'ready' || m.status === 'pending').flatMap(uidsIn)
+                        assert.strictEqual(new Set(waiting).size, waiting.length, 'a player is in two places')
+                        const played = (list) => list.filter((m) => m.status === 'reported')
+                        for (const m of played(before)) assert.deepStrictEqual(find(matches, m.id), m)
                     }
-                    playOut(matches)
+                    assert.strictEqual(playOut(matches).placements.length, count)
                 }
             }
         }
     },
-    'only single elimination slots can be emptied, one per match'() {
-        const double = engine.generateBracket(players(4), 'double-elim').matches
-        assert.throws(() => engine.assignSlot(double, 'w-r1-m1', 1, null), /cannot be left empty/)
-        const start = engine.generateBracket(players(4), 'single-elim').matches
-        const { matches } = engine.assignSlot(start, 'w-r1-m1', 1, null)
-        assert.throws(() => engine.assignSlot(matches, 'w-r1-m1', 2, null), /at least one player/)
-        assert.strictEqual(playOut(matches).placements.length, 3)
-        const removed = players(4).find((p) => !firstRoundUids(matches).includes(p.uid))
-        assert.strictEqual(playOut(engine.assignSlot(matches, 'w-r1-m1', 1, removed).matches).placements.length, 4)
+    'dropping on a player swaps them, also in later rounds and after playing'() {
+        let { matches } = engine.generateBracket(players(5), 'single-elim')
+        const drop = (uid, matchId, slotNum) => (matches = engine.assignSlot(matches, matchId, slotNum, { uid, userName: uid }).matches)
+        drop('p5', 'w-r1-m1', 1)
+        assert.deepStrictEqual([find(matches, 'w-r1-m1').winnerUid, find(matches, 'w-r2-m1').slot1.uid], ['p5', 'p5'])
+        matches = engine.advanceMatch(matches, 'w-r1-m2', 'p1').matches
+        drop('p1', 'w-r2-m2', 1)
+        assert.deepStrictEqual([find(matches, 'w-r2-m1').slot2.uid, find(matches, 'w-r2-m2').slot1.uid], ['p2', 'p1'])
+        assert.strictEqual(find(matches, 'w-r1-m2').winnerUid, 'p1')
+        assert.throws(() => engine.revertMatch(matches, 'w-r1-m2'), /move them back first/)
+        drop('p1', 'w-r2-m1', 2)
+        engine.revertMatch(matches, 'w-r1-m2')
+        assert.throws(() => drop('p4', 'w-r2-m1', 1), /already out/)
+        assert.throws(() => drop('p2', 'w-r1-m2', 1), /already been played/)
+        assert.throws(() => drop('p1', 'w-r1-m1', 1), /cannot go back/)
     },
-    'players who have already played cannot be reassigned'() {
-        const start = engine.generateBracket(players(4), 'single-elim').matches
-        const played = find(start, 'w-r1-m1').slot1
-        const { matches } = engine.advanceMatch(start, 'w-r1-m1', played.uid)
-        assert.throws(() => engine.assignSlot(matches, 'w-r1-m2', 1, played), /already played/)
-        assert.throws(() => engine.assignSlot(matches, 'w-r1-m1', 1, { uid: 'new', userName: 'New' }), /no longer be changed/)
-        assert.throws(() => engine.assignSlot(matches, 'w-r2-m1', 1, played), /first round/)
-        const roundRobin = engine.generateBracket(players(4), 'round-robin').matches
-        assert.throws(() => engine.assignSlot(roundRobin, 'rr-r1-m1', 1, played), /first round/)
+    'dropping on a place ahead records the results that lead there'() {
+        let { matches } = engine.generateBracket(players(4), 'double-elim')
+        const drop = (n, matchId, slotNum, canReport) =>
+            (matches = engine.assignSlot(matches, matchId, slotNum, players(4)[n - 1], canReport).matches)
+        assert.throws(() => drop(1, 'w-r2-m1', 1, false), /in progress/)
+        assert.throws(() => drop(1, 'w-r2-m1', 2), /cannot get to that place/)
+        assert.throws(() => drop(1, 'gf1', 1), /no opponent yet/)
+        drop(4, 'l-r1-m1', 1)
+        assert.deepStrictEqual([find(matches, 'w-r1-m1').winnerUid, find(matches, 'w-r2-m1').slot1.uid], ['p1', 'p1'])
+        drop(3, 'w-r2-m1', 2)
+        assert.strictEqual(find(matches, 'l-r1-m1').slot2.uid, 'p2')
+        drop(3, 'gf1', 1)
+        assert.strictEqual(find(matches, 'l-r2-m1').slot2.uid, 'p1')
+    },
+    'dropping on a bye takes that place'() {
+        const start = engine.generateBracket(players(5), 'double-elim').matches
+        const { matches } = engine.assignSlot(start, 'w-r1-m1', 2, players(5)[4])
+        assert.deepStrictEqual(uidsIn(find(matches, 'w-r1-m1')), ['p1', 'p5'])
+        assert.deepStrictEqual([find(matches, 'w-r1-m1').status, find(matches, 'w-r2-m1').slot1], ['ready', null])
+        assert.strictEqual(find(matches, 'w-r2-m1').slot2.uid, 'p4')
+    },
+    'a player who was moved ahead cannot also take a bye'() {
+        let { matches } = engine.generateBracket(players(5), 'single-elim')
+        matches = engine.advanceMatch(matches, 'w-r2-m2', 'p2').matches
+        matches = engine.assignSlot(matches, 'w-r3-m1', 2, players(5)[4]).matches
+        assert.throws(() => engine.assignSlot(matches, 'w-r1-m1', 2, players(5)[4]), /was moved ahead/)
+    },
+    'a first round place can be emptied, and filled again'() {
+        for (const format of ['single-elim', 'double-elim']) {
+            const start = engine.generateBracket(players(4), format).matches
+            const { matches } = engine.assignSlot(start, 'w-r1-m1', 1, null)
+            assert.strictEqual(find(matches, 'w-r2-m1').slot1.uid, 'p4')
+            assert.throws(() => engine.assignSlot(matches, 'w-r1-m1', 2, null), /at least one player/)
+            assert.strictEqual(playOut(matches).placements.length, 3)
+            assert.deepStrictEqual(engine.assignSlot(matches, 'w-r1-m1', 1, players(4)[0]).matches, start)
+        }
+        const two = engine.generateBracket(players(2), 'single-elim').matches
+        assert.throws(() => engine.assignSlot(two, 'w-r1-m1', 1, null), /at least 2 players/)
+    },
+    'round robin players cannot be moved'() {
+        const { matches } = engine.generateBracket(players(4), 'round-robin')
+        assert.throws(() => engine.assignSlot(matches, 'rr-r1-m1', 1, players(4)[3]), /round robin/)
     },
 }
 

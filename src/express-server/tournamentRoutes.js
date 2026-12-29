@@ -48,7 +48,6 @@ function registerTournamentRoutes(app) {
         resume: (body, uid) => data.resumeTournament(body.tournamentId, uid),
         cancel: (body, uid) => data.cancelTournament(body.tournamentId, uid),
         'assign-slot': (body, uid) => data.assignSlot(body.tournamentId, body, uid),
-        'swap-players': (body, uid) => data.swapPlayers(body.tournamentId, body.uidA, body.uidB, uid),
         'report-match': (body, uid) => data.reportMatch(body.tournamentId, body.matchId, body.winnerUid, uid),
         'revert-match': (body, uid) => data.revertMatch(body.tournamentId, body.matchId, uid),
         'player-history': (body) => data.getPlayerTournamentHistory(body.uid, body.limit, body.cursor),
