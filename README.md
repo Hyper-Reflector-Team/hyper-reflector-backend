@@ -45,6 +45,10 @@ On the live server, Caddy handles HTTPS and passes requests on to the API and, f
 deploy/Caddyfile. Both services then need VNEW_TRUST_PROXY=1, which ecosystem.config.js sets, so they read player addresses from
 x-forwarded-for. They only trust that header from a proxy on the same machine.
 
+Match streams need [MediaMTX](https://github.com/bluenviron/mediamtx/releases) on the live server. Put its Linux binary at
+/home/runner/mediamtx/mediamtx, open UDP port 8189, and run `hr restart`. Streaming stays off without it. Limits such as
+viewers per stream and bandwidth per month are the VNEW_STREAM settings in src/websocket-server/config.ts.
+
 - service_account_key.json (used by both the API and the websocket server)
   // service account key will come from google cloud platform, and you'll need this to host the firebase server.
   // you can create your own firebase account for local testing and use that service_account_key.json

@@ -7,7 +7,8 @@ import {
     SIGNAL_PORT,
 } from './config';
 import { refreshProfile } from './services/profile';
-import { announceTournamentChange, handleMessage, endGuestSession, endPlayerSession } from './message-handler';
+import { onStreamChange } from './services/streams';
+import { announceTournamentChange, broadcastMatchListSnapshot, handleMessage, endGuestSession, endPlayerSession } from './message-handler';
 import { connectedUsers, userLobby } from './state';
 import { AugmentedWebSocket, MessageContext, SignalMessage } from './types';
 import {
@@ -145,6 +146,15 @@ wss.on('connection', (ws, req) => {
         removeUserFromAllLobbies(augmented.uid, wss);
         broadcastLobbyCounts(wss);
     });
+});
+
+const STREAM_CHANGE_DELAY_MS = 500;
+let streamChange: NodeJS.Timeout | undefined;
+onStreamChange(() => {
+    streamChange ??= setTimeout(() => {
+        streamChange = undefined;
+        broadcastMatchListSnapshot(wss);
+    }, STREAM_CHANGE_DELAY_MS);
 });
 
 const heartbeatTicker = setInterval(() => {

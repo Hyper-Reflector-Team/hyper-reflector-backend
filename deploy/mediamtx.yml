@@ -1,0 +1,36 @@
+# Forwards match streams to their viewers. Everything except the WebRTC media port stays on this machine:
+# the websocket server decides who may send or watch, and passes the WebRTC setup along.
+# Anything not listed here keeps MediaMTX's default.
+
+logLevel: warn
+
+# Used by the websocket server for bandwidth counting.
+api: true
+apiAddress: 127.0.0.1:9997
+
+webrtc: true
+webrtcAddress: 127.0.0.1:8889
+# The one public port. Open it in the firewall: 8189/udp.
+webrtcLocalUDPAddress: :8189
+
+rtsp: false
+rtmp: false
+hls: false
+srt: false
+moq: false
+
+authInternalUsers:
+  - user: any
+    pass:
+    ips: ['127.0.0.1', '::1']
+    permissions:
+      - action: publish
+        path: '~^match-'
+      - action: read
+        path: '~^match-'
+      - action: api
+
+paths:
+  '~^match-[0-9a-f-]+$':
+    # The websocket server switches senders itself.
+    overridePublisher: false

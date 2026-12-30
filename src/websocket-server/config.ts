@@ -15,3 +15,16 @@ export const GUEST_TICKET_TTL_MS = 2 * 60_000;
 export const LOBBY_IDLE_TIMEOUT_MS = Number(process.env.VNEW_LOBBY_IDLE_TIMEOUT ?? 30000);
 // Set this when a reverse proxy on this machine sits in front. Direct connections are still never trusted.
 export const TRUST_PROXY = process.env.VNEW_TRUST_PROXY === '1';
+
+// Match streams. MediaMTX has to be running, see deploy/mediamtx.yml.
+export const STREAMS_ENABLED = process.env.VNEW_STREAMS === '1';
+export const MEDIA_URL = process.env.VNEW_MEDIA_URL ?? 'http://127.0.0.1:8889';
+export const MEDIA_API_URL = process.env.VNEW_MEDIA_API_URL ?? 'http://127.0.0.1:9997';
+export const STREAM_HEIGHT = Number(process.env.VNEW_STREAM_HEIGHT ?? 480);
+export const STREAM_KBPS = Number(process.env.VNEW_STREAM_KBPS ?? 1000);
+export const MAX_STREAMS = Number(process.env.VNEW_MAX_STREAMS ?? 3);
+export const MAX_STREAM_VIEWERS = Number(process.env.VNEW_MAX_STREAM_VIEWERS ?? 10);
+export const STREAM_MONTHLY_GB = Number(process.env.VNEW_STREAM_MONTHLY_GB ?? 700);
+export const STREAM_DAILY_GB = Number(process.env.VNEW_STREAM_DAILY_GB ?? 50);
+// Without a file, the count starts over whenever the server restarts.
+export const STREAM_USAGE_FILE = process.env.VNEW_STREAM_USAGE_FILE ?? '';

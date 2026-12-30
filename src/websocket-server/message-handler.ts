@@ -28,6 +28,7 @@ import { verifyLogin } from './services/auth';
 import { fetchProfile, PLACEHOLDER_PROFILE, retryProfile } from './services/profile';
 import { getPlayer, Guest, isGuest, removeGuest, setPlayerMatch } from './services/guests';
 import { cancelCodesFor, handleCodeMessage, isCodeMessage } from './services/match-codes';
+import { endStream, forgetStreamUser, handleStreamMessage, isStreamMessage, streamInfo } from './services/streams';
 import {
     acceptChallenge,
     clearChallengesBetween,
@@ -154,12 +155,14 @@ type SerializedMatch = {
         accountElo?: number;
         playerSlot: 0 | 1;
     }>;
+    stream: { viewers: number } | null;
 };
 
 function buildMatchListPayload(): { type: 'match-list'; matches: SerializedMatch[] } {
     const listed = [...activeMatches.values()].filter((match) => !match.players.some((player) => isGuest(player.uid)));
     const matches = listed.map((match) => ({
         ...match,
+        stream: streamInfo(match.id),
         players: match.players.map((player) => {
             const source = connectedUsers.get(player.uid);
             return {
@@ -186,7 +189,7 @@ function sendMatchListSnapshot(ws: WebSocket | undefined) {
     ws.send(JSON.stringify(buildMatchListPayload()));
 }
 
-function broadcastMatchListSnapshot(wss: WebSocketServer) {
+export function broadcastMatchListSnapshot(wss: WebSocketServer) {
     const payload = JSON.stringify(buildMatchListPayload());
     joinedClients(wss).forEach((client) => {
         if (client.readyState === WebSocket.OPEN) {
@@ -256,6 +259,7 @@ export function endPlayerSession(uid: string, wss: WebSocketServer, reason: stri
     clearChallengesFor(uid);
     cancelCodesFor(uid);
     forceCloseMatchForUser(uid, wss, reason);
+    forgetStreamUser(uid);
 }
 
 export function endGuestSession(ws: AugmentedWebSocket, wss: WebSocketServer, reason: string) {
@@ -286,6 +290,11 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
 
     const uid = ctx.ws.uid;
     if (!uid) return;
+
+    if (isStreamMessage(message)) {
+        await handleStreamMessage(uid, message);
+        return;
+    }
 
     switch (message.type) {
         case 'updateSocketState':
@@ -1127,6 +1136,7 @@ function forceCloseMatchForUser(
     }
     const match = activeMatches.get(matchId);
     activeMatches.delete(matchId);
+    endStream(matchId);
 
     const participants = match?.players ?? [{ uid, playerSlot: 0 as 0 | 1 }];
 

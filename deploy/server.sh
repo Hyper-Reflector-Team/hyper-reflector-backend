@@ -122,7 +122,7 @@ update() {
     say "Building"
     (cd "$REPO" && npm run build) || fail "the build failed, so nothing was restarted"
 
-    if grep -qE '^(everything|ecosystem\.config\.js|src/util-servers/.*|src/shared/match-ticket\.js)$' <<<"$changed"; then
+    if grep -qE '^(everything|ecosystem\.config\.js|src/util-servers/.*|src/shared/match-ticket\.js|deploy/mediamtx\.yml)$' <<<"$changed"; then
         restart_services
     else
         restart_services express sockets
