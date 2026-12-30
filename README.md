@@ -33,7 +33,13 @@ pm2 start ecosystem.config.js
 pm2 save
 ```
 
-After pulling new code, run `npm run build` again and then `pm2 restart express sockets holepuncher spectate-relay`.
+After that, `deploy/server.sh` does the everyday work. Add this to `~/.bashrc` for root and for `runner`:
+
+```
+alias hr='bash /home/runner/hyper-reflector-backend/deploy/server.sh'
+```
+
+`hr update` pulls, builds and restarts whatever changed. Run `hr` on its own to see the other commands.
 
 On the live server, Caddy handles HTTPS and passes requests on to the API and, for /ws, the websocket server. Its config is
 deploy/Caddyfile. Both services then need VNEW_TRUST_PROXY=1, which ecosystem.config.js sets, so they read player addresses from

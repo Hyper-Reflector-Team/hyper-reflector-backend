@@ -5,15 +5,29 @@ export MATCH_SECRET
 exec ./bin/holepunch
 `
 
+// The replay appliance is built from the emulator repo and copied to the server by hand.
+const REPLAY_APPLIANCE = '/home/runner/replay-appliance/ReplayAppliance'
+// It writes to `replay-data` in here, which is where the API reads replays from.
+const REPLAY_HOME = '/home/runner/replays'
+
 const behindProxy = { env: { VNEW_TRUST_PROXY: '1' } }
 
 const service = (name, script, options = {}) => ({ name, script, cwd: __dirname, ...options })
 
 module.exports = {
     apps: [
-        service('express', './src/express-server/v2Express.js', behindProxy),
+        service('express', './src/express-server/v2Express.js', {
+            env: { ...behindProxy.env, VNEW_REPLAY_DIR: `${REPLAY_HOME}/replay-data` },
+        }),
         service('sockets', './dist/websocket-server/server.js', behindProxy),
         service('holepuncher', '/bin/bash', { args: ['-c', startHolePuncher], interpreter: 'none' }),
         service('spectate-relay', './bin/spectate-relay', { interpreter: 'none' }),
+        service('replays', REPLAY_APPLIANCE, {
+            args: ['replay-appliance'],
+            cwd: REPLAY_HOME,
+            interpreter: 'none',
+            // Time to finish the recordings that are still running.
+            kill_timeout: 10_000,
+        }),
     ],
 }

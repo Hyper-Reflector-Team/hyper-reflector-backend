@@ -97,7 +97,7 @@ const tests = {
         assert.deepStrictEqual(db.read('users/me'), before)
         assert.deepStrictEqual(
             [...db.docs.keys()].sort(),
-            [`global-matches/${matchId}`, `recent-matches/${ME}/sessions/${matchId}`, 'users/me']
+            [`global-matches/${matchId}`, `recent-matches/${ME}/sessions/${matchId}`, 'replays/1798594993692', 'users/me']
         )
     },
     async 'someone else cannot use my ticket'() {

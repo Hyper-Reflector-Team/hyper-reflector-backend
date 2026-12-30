@@ -1,5 +1,6 @@
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
 const { getCharacterByCode, parseMatchData } = require('./data')
+const { rememberReplay, writeReplay } = require('./replays')
 const { notifyProfileChanged } = require('./socketNotifier')
 const { MOCK_PLAYER } = require('./mockPlayers')
 const { InvalidRequestError } = require('./routeHelpers')
@@ -119,6 +120,8 @@ function writeHistory(transaction, session) {
         const ref = db.collection('recent-matches').doc(uid).collection('sessions').doc(session.sessionId)
         transaction.set(ref, summary)
     }
+    writeReplay(transaction, summary)
+    return summary
 }
 
 function characterStats(report, slot) {
@@ -193,19 +196,21 @@ function writeGlobalStats(transaction, report) {
 }
 
 // Only the player's own history changes: a mock match must never move ratings, the leaderboard or global stats.
-function saveMockResult(report) {
-    return db.runTransaction(async (transaction) => {
+async function saveMockResult(report) {
+    const { status, match } = await db.runTransaction(async (transaction) => {
         const session = await transaction.get(db.collection('global-matches').doc(report.matchId))
         const existing = session.exists ? session.data() : null
-        if (existing?.matches.some((match) => match.game === report.game)) return 'duplicate'
+        if (existing?.matches.some((match) => match.game === report.game)) return { status: 'duplicate' }
 
         const user = await transaction.get(db.collection('users').where('uid', '==', report.uid).limit(1))
         if (user.empty) throw new InvalidRequestError('the player needs an account')
         const userName = user.docs[0].data().userName ?? null
         const names = report.players.map((uid) => (uid === MOCK_PLAYER.uid ? MOCK_PLAYER.userName : userName))
-        writeHistory(transaction, buildSession(existing, report, names, true))
-        return 'confirmed'
+        const match = writeHistory(transaction, buildSession(existing, report, names, true))
+        return { status: 'confirmed', match }
     })
+    if (match) await rememberReplay(match)
+    return status
 }
 
 // Elo only moves once both players report the same winner, or the loser reports the loss.
@@ -216,7 +221,7 @@ async function reportMatchResult(body, uid) {
     const resultRef = db.collection('match-results').doc(`${report.matchId}-g${report.game}`)
     const sessionRef = db.collection('global-matches').doc(report.matchId)
 
-    const { status, ratingsChanged } = await db.runTransaction(async (transaction) => {
+    const { status, ratingsChanged, match } = await db.runTransaction(async (transaction) => {
         const result = await transaction.get(resultRef)
         const existing = result.exists ? result.data() : null
         const outcome = resolveStatus(report, existing)
@@ -246,13 +251,14 @@ async function reportMatchResult(body, uid) {
 
         const names = userDocs.map((doc) => doc.data().userName ?? null)
         const confirmed = outcome === 'confirmed'
-        writeHistory(transaction, buildSession(session.exists ? session.data() : null, report, names, confirmed))
-        if (!confirmed) return { status: outcome }
+        const match = writeHistory(transaction, buildSession(session.exists ? session.data() : null, report, names, confirmed))
+        if (!confirmed) return { status: outcome, match }
 
         writeGlobalStats(transaction, report)
         writeRatings(transaction, report, userDocs, streakDocs)
-        return { status: outcome, ratingsChanged: true }
+        return { status: outcome, ratingsChanged: true, match }
     })
+    if (match) await rememberReplay(match)
 
     if (status === 'conflict') {
         console.warn(`Players disagree on the result of match ${report.matchId} game ${report.game}`)

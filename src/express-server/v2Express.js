@@ -22,6 +22,7 @@ const api = require('./firebaseCalls')
 const { getLeaderboard } = require('./leaderboard')
 const { reportMatchResult } = require('./matchResults')
 const { startMockMatch } = require('./mockMatches')
+const { registerReplayRoutes, startReplayCleanup, withReplays } = require('./replays')
 const { updateOwnProfile, validateUserName } = require('./profile')
 const { notifyProfileChanged } = require('./socketNotifier')
 const { rememberPlayer } = require('./playerNames')
@@ -244,7 +245,7 @@ app.post('/get-user-matches', async (req, res) => {
 
         if (matches.length > 0) {
             return res.json({
-                matches,
+                matches: await withReplays(matches),
                 lastVisible: lastVisible ? lastVisible.id : null,
                 firstVisible: firstVisible ? firstVisible.id : null,
                 totalMatches,
@@ -446,9 +447,11 @@ app.post('/admin/create-conditional-flair', async (req, res) => {
 })
 
 registerTournamentRoutes(app)
+registerReplayRoutes(app)
 
 // init listen
 app.listen(port, () => {
+    startReplayCleanup()
     console.log(`v2 firebase api on port ${port}`)
 })
 

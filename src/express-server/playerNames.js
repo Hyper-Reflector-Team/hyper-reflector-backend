@@ -86,4 +86,4 @@ async function searchPlayers(text, limit = MAX_RESULTS) {
         .map(({ player }) => player)
 }
 
-module.exports = { searchPlayers, rememberPlayer }
+module.exports = { matchScore, rememberPlayer, searchPlayers, simplify }

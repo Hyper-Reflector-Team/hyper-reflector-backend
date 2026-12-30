@@ -43,6 +43,7 @@ function createFirestore() {
         id: path.split('/').pop(),
         set: async (data) => docs.set(path, merge(undefined, data)),
         update: async (data) => docs.set(path, merge(docs.get(path), data)),
+        delete: async () => docs.delete(path),
         collection: (name) => collection(`${path}/${name}`),
     })
     const collection = (path) => ({
