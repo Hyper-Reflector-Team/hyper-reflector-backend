@@ -1,5 +1,6 @@
 const { getAuth } = require('firebase-admin/auth')
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
+const { isTestAccount } = require('./mockPlayers')
 const { searchPlayers } = require('./playerNames')
 
 // firebase related commands
@@ -257,16 +258,11 @@ async function getCustomToken(idToken) {
 }
 
 // match related functions
-async function getGlobalSet(uid, matchId) {
+async function getGlobalSet(uid, matchId, viewerUid) {
     if (!uid) return null
-    const setCollectionRef = db.collection('global-matches').doc(matchId)
-    const data = await setCollectionRef.get()
-    if (!data.empty) {
-        if (!data.data()) return null
-        return data.data()
-    } else {
-        return null
-    }
+    const set = (await db.collection('global-matches').doc(matchId).get()).data()
+    if (!set || (set.mock && ![set.player1, set.player2].includes(viewerUid))) return null
+    return set
 }
 
 async function getGlobalStats(uid) {
@@ -426,10 +422,30 @@ async function searchUsers(query, limit) {
     return { users, nextCursor: null }
 }
 
-async function getUserMatches(uid, limit = 10, lastMatchId = null, firstMatchId = null) {
+// Test accounts are few, so their whole history is read instead of keeping a field on every match to filter by.
+async function getMatchesWithoutMocks(matchCollectionRef, limit, lastMatchId, firstMatchId) {
+    const snapshot = await matchCollectionRef.orderBy('timestamp', 'desc').get()
+    const docs = snapshot.docs.filter((doc) => !doc.data().mock)
+    const indexOf = (id) => (id ? docs.findIndex((doc) => doc.id === id) : -1)
+
+    const first = indexOf(firstMatchId)
+    const start = first >= 0 ? Math.max(first - limit, 0) : indexOf(lastMatchId) + 1
+    const page = docs.slice(start, first >= 0 ? first : start + limit)
+    return {
+        matches: page.map((doc) => ({ id: doc.id, ...doc.data() })),
+        lastVisible: page[page.length - 1] || null,
+        firstVisible: page[0] || null,
+        totalMatches: docs.length,
+    }
+}
+
+async function getUserMatches(uid, limit = 10, lastMatchId = null, firstMatchId = null, viewerUid = null) {
     if (!uid) return null
 
     const matchCollectionRef = db.collection('recent-matches').doc(uid).collection('sessions')
+    if (isTestAccount(uid) && viewerUid !== uid) {
+        return getMatchesWithoutMocks(matchCollectionRef, limit, lastMatchId, firstMatchId)
+    }
     const totalMatchesSnapshot = await matchCollectionRef.count().get()
     const totalMatches = totalMatchesSnapshot.data().count
 

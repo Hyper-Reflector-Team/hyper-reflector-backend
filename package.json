@@ -15,6 +15,7 @@
     "test:codes": "npx ts-node src/tests/match-code-test.ts",
     "test:profiles": "npx ts-node src/tests/profile-test.ts && node src/tests/profile-save-test.js",
     "test:crashes": "npx ts-node src/tests/crash-resistance-test.ts",
+    "test:recording": "npx ts-node src/tests/match-recording-test.ts && node src/tests/mock-match-test.js",
     "test:leaderboard": "node src/tests/leaderboard-test.js",
     "test:results": "node src/tests/match-results-test.js",
     "test:tournament": "node src/tests/tournament-engine-test.js && node src/tests/tournament-routes-test.js",

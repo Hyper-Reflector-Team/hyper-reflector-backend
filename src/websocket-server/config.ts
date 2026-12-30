@@ -4,6 +4,8 @@ export const SIGNAL_PORT = Number(process.env.VNEW_SIGNAL_PORT ?? 3004);
 // The API runs on the same machine, so these requests and the secret they carry never leave it.
 export const API_URL = `http://127.0.0.1:${serverInfo.API_PORT}`;
 export const DEFAULT_LOBBY_ID = process.env.VNEW_DEFAULT_LOBBY ?? 'Hyper Reflector';
+// Mock matches are recorded either way. Off until the emulator survives losing the replay appliance mid-match.
+export const RECORD_MATCHES = process.env.VNEW_RECORD_MATCHES === '1';
 export const HEARTBEAT_INTERVAL_MS = Number(process.env.VNEW_HEARTBEAT ?? 30000);
 export const HEARTBEAT_TERMINATE_AFTER_MS = 90000;
 export const MAX_MESSAGE_BYTES = 256 * 1024;

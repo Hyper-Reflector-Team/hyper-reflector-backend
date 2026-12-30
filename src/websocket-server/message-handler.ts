@@ -22,7 +22,7 @@ import {
     syncUserToLobby,
     toPublicUser,
 } from './services/lobby';
-import { API_URL, DEFAULT_LOBBY_ID, GUEST_TICKET_TTL_MS, JOIN_REFUSED_CLOSE_CODE } from './config';
+import { API_URL, DEFAULT_LOBBY_ID, GUEST_TICKET_TTL_MS, JOIN_REFUSED_CLOSE_CODE, RECORD_MATCHES } from './config';
 import { handleEstimatePing, populateGeoForUser } from './services/ping';
 import { verifyLogin } from './services/auth';
 import { fetchProfile, PLACEHOLDER_PROFILE, retryProfile } from './services/profile';
@@ -38,6 +38,7 @@ import {
 
 const serverInfo = require('../../keys/server.ts');
 const { createMatchTicket, requireMatchSecret } = require('../shared/match-ticket');
+const { startRecording } = require('../shared/replay-appliance');
 
 const MATCH_SECRET = requireMatchSecret(serverInfo);
 const HOLEPUNCH_PORT = Number(serverInfo.PUNCH_PORT ?? 33334);
@@ -207,8 +208,20 @@ function buildMatchPlayerEntry(player: ConnectedUser | Guest, playerSlot: 0 | 1)
     };
 }
 
-function issueTicket(matchId: string, uid: string, peerUid: string, slot: 0 | 1, ranked: boolean, ttlMs?: number): string {
-    return createMatchTicket({ matchId, uid, peerUid, slot, ranked }, MATCH_SECRET, undefined, ttlMs);
+type TicketOptions = { ranked?: boolean; ttlMs?: number; replay?: Recording };
+
+function issueTicket(matchId: string, uid: string, peerUid: string, slot: 0 | 1, options: TicketOptions = {}): string {
+    const { ranked = false, ttlMs, replay } = options;
+    const claims = { matchId, uid, peerUid, slot, ranked, replayId: replay?.sessionId };
+    return createMatchTicket(claims, MATCH_SECRET, undefined, ttlMs);
+}
+
+type Recording = { port: number; sessionId: number } | null;
+
+/** Takes the players in slot order. Resolves to null when the match won't be recorded. */
+async function recordMatch(gameName: string | null | undefined, uids: string[]): Promise<Recording> {
+    if (!RECORD_MATCHES || uids.some(isGuest)) return null;
+    return startRecording(gameName, uids.map((uid) => connectedUsers.get(uid)?.userName));
 }
 
 function notifyHolePunchKill(ticket: string) {
@@ -259,9 +272,11 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
     }
 
     if (isCodeMessage(message)) {
-        handleCodeMessage(ctx, message, (hostUid, joinerUid, gameName) =>
-            startCodeMatch(hostUid, joinerUid, gameName, ctx.wss)
-        );
+        let starting: Promise<void> | undefined;
+        handleCodeMessage(ctx, message, (hostUid, joinerUid, gameName) => {
+            starting = startCodeMatch(hostUid, joinerUid, gameName, ctx.wss);
+        });
+        await starting;
         return;
     }
     if (ctx.ws.guestUid && message.type === 'matchEnd') {
@@ -345,7 +360,7 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
             handleUpdateLobbyGame(ctx, message);
             break;
         case 'rank-queue-accept':
-            handleRankQueueAccept(ctx, message);
+            await handleRankQueueAccept(ctx, message);
             break;
         case 'rank-queue-decline':
             handleRankQueueDecline(ctx, message);
@@ -582,6 +597,11 @@ async function handleRequestMatch(
         return;
     }
 
+    const challengerSlot = preferredSlot === 1 ? 1 : 0;
+    const opponentSlot = challengerSlot === 0 ? 1 : 0;
+    // Players can leave while this waits, so they are only looked up afterwards.
+    const replay = await recordMatch(gameName, challengerSlot === 0 ? [challengerId, opponentId] : [opponentId, challengerId]);
+
     const challenger = connectedUsers.get(challengerId);
     const opponent = connectedUsers.get(opponentId);
 
@@ -637,6 +657,7 @@ async function handleRequestMatch(
         serverHost: serverInfo.COTURN_IP,
         serverPort,
         requestedBy,
+        replay,
     };
 
     const sendMatchStart = (recipient: ConnectedUser, playerSlot: 0 | 1, opponentUid: string) => {
@@ -649,13 +670,10 @@ async function handleRequestMatch(
                 ...basePayload,
                 playerSlot,
                 opponentUid,
-                ticket: issueTicket(matchId, recipient.uid, opponentUid, playerSlot, false),
+                ticket: issueTicket(matchId, recipient.uid, opponentUid, playerSlot, { replay }),
             })
         );
     };
-
-    const challengerSlot = preferredSlot === 1 ? 1 : 0;
-    const opponentSlot = challengerSlot === 0 ? 1 : 0;
 
     sendMatchStart(resolvedChallenger, challengerSlot, opponentId);
     sendMatchStart(resolvedOpponent, opponentSlot, challengerId);
@@ -1133,7 +1151,7 @@ function forceCloseMatchForUser(
         participants.forEach((player) => {
             const opponent = participants.find((target) => target.uid !== player.uid);
             if (opponent) {
-                notifyHolePunchKill(issueTicket(matchId, player.uid, opponent.uid, player.playerSlot, false));
+                notifyHolePunchKill(issueTicket(matchId, player.uid, opponent.uid, player.playerSlot));
             }
         });
     }
@@ -1306,7 +1324,7 @@ function leaveRankedQueue(uid: string) {
     }
 }
 
-function handleRankQueueAccept(ctx: MessageContext, message: Extract<SignalMessage, { type: 'rank-queue-accept' }>) {
+async function handleRankQueueAccept(ctx: MessageContext, message: Extract<SignalMessage, { type: 'rank-queue-accept' }>) {
     const { matchId, uid } = message;
     if (!ctx.ws.uid || uid !== ctx.ws.uid) return;
 
@@ -1318,8 +1336,11 @@ function handleRankQueueAccept(ctx: MessageContext, message: Extract<SignalMessa
 
     if (pending.accepted.has(pending.uidA) && pending.accepted.has(pending.uidB)) {
         clearTimeout(pending.timeout);
+        const replay = await recordMatch(pending.gameName, [pending.uidA, pending.uidB]);
+        // Gone if a player left or declined in the meantime, or if a repeated accept already started it.
+        if (pendingRankMatches.get(matchId) !== pending) return;
         pendingRankMatches.delete(matchId);
-        startRankedMatch(pending.uidA, pending.uidB, ctx.wss, pending.gameName, matchId);
+        startRankedMatch(pending.uidA, pending.uidB, ctx.wss, replay, pending.gameName, matchId);
     }
 }
 
@@ -1339,7 +1360,14 @@ function handleRankQueueDecline(ctx: MessageContext, message: Extract<SignalMess
     sendToUser(otherUid, { type: 'rank-queue-cancelled', matchId, reason: 'opponent-declined' });
 }
 
-function startRankedMatch(uidA: string, uidB: string, wss: WebSocketServer, gameName?: string, matchId?: string) {
+function startRankedMatch(
+    uidA: string,
+    uidB: string,
+    wss: WebSocketServer,
+    replay: Recording,
+    gameName?: string,
+    matchId?: string
+) {
     const userA = connectedUsers.get(uidA);
     const userB = connectedUsers.get(uidB);
     if (!userA || !userB) return;
@@ -1360,14 +1388,15 @@ function startRankedMatch(uidA: string, uidB: string, wss: WebSocketServer, game
         serverPort,
         requestedBy: 'ranked-queue',
         isRanked: true,
+        replay,
     };
 
     if (userA.ws?.readyState === WebSocket.OPEN) {
-        const ticket = issueTicket(resolvedMatchId, uidA, uidB, 0, true);
+        const ticket = issueTicket(resolvedMatchId, uidA, uidB, 0, { ranked: true, replay });
         userA.ws.send(JSON.stringify({ ...basePayload, playerSlot: 0, opponentUid: uidB, ticket }));
     }
     if (userB.ws?.readyState === WebSocket.OPEN) {
-        const ticket = issueTicket(resolvedMatchId, uidB, uidA, 1, true);
+        const ticket = issueTicket(resolvedMatchId, uidB, uidA, 1, { ranked: true, replay });
         userB.ws.send(JSON.stringify({ ...basePayload, playerSlot: 1, opponentUid: uidA, ticket }));
     }
 
@@ -1391,8 +1420,15 @@ function startRankedMatch(uidA: string, uidB: string, wss: WebSocketServer, game
 }
 
 /** The player who made the code is player 1. Works for any mix of guests and logged-in players. */
-function startCodeMatch(hostUid: string, joinerUid: string, gameName: string, wss: WebSocketServer) {
-    const players = [getPlayer(hostUid)!, getPlayer(joinerUid)!];
+async function startCodeMatch(hostUid: string, joinerUid: string, gameName: string, wss: WebSocketServer) {
+    const replay = await recordMatch(gameName, [hostUid, joinerUid]);
+    const found = [getPlayer(hostUid), getPlayer(joinerUid)];
+    if (found.some((player) => !player || player.currentMatchId || player.ws.readyState !== WebSocket.OPEN)) {
+        const reply = JSON.stringify({ type: 'code-error', reason: 'invalid-code' });
+        found.forEach((player) => player?.ws.readyState === WebSocket.OPEN && player.ws.send(reply));
+        return;
+    }
+    const players = found as (ConnectedUser | Guest)[];
     const accounts = players.filter((player) => !isGuest(player.uid));
     const hasGuest = accounts.length < players.length;
     const matchId = randomUUID();
@@ -1418,7 +1454,11 @@ function startCodeMatch(hostUid: string, joinerUid: string, gameName: string, ws
                 opponentUid,
                 playerSlot: slot,
                 hasGuest,
-                ticket: issueTicket(matchId, player.uid, opponentUid, slot, false, hasGuest ? GUEST_TICKET_TTL_MS : undefined),
+                replay,
+                ticket: issueTicket(matchId, player.uid, opponentUid, slot, {
+                    ttlMs: hasGuest ? GUEST_TICKET_TTL_MS : undefined,
+                    replay,
+                }),
             })
         );
         setPlayerMatch(player.uid, matchId);

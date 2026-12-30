@@ -21,6 +21,7 @@ initializeApp({
 const api = require('./firebaseCalls')
 const { getLeaderboard } = require('./leaderboard')
 const { reportMatchResult } = require('./matchResults')
+const { startMockMatch } = require('./mockMatches')
 const { updateOwnProfile, validateUserName } = require('./profile')
 const { notifyProfileChanged } = require('./socketNotifier')
 const { rememberPlayer } = require('./playerNames')
@@ -222,6 +223,10 @@ app.post('/upload-match', withUser(async (req, res, { uid }) => {
     res.json({ status: await reportMatchResult(req.body, uid) })
 }))
 
+app.post('/start-mock-match', withUser(async (req, res, { uid }) => {
+    res.json(await startMockMatch(req.body, uid))
+}))
+
 app.post('/get-user-matches', async (req, res) => {
     try {
         const decodedToken = await getAuth().verifyIdToken(req.body.idToken)
@@ -233,7 +238,8 @@ app.post('/get-user-matches', async (req, res) => {
             userUID,
             10,
             lastMatchId,
-            firstMatchId
+            firstMatchId,
+            uid
         )
 
         if (matches.length > 0) {
@@ -258,7 +264,7 @@ app.post('/get-global-set', async (req, res) => {
         const uid = decodedToken.uid
         const { userUID, matchId } = req.body
 
-        const globalSet = await api.getGlobalSet(userUID, matchId)
+        const globalSet = await api.getGlobalSet(userUID, matchId, uid)
 
         if (globalSet) {
             return res.json({

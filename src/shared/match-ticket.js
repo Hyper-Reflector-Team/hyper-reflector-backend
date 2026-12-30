@@ -14,8 +14,14 @@ function requireMatchSecret(serverInfo) {
     return secret
 }
 
-function createMatchTicket({ matchId, uid, peerUid, slot, ranked }, secret, now = Date.now(), ttlMs = TICKET_TTL_MS) {
-    const claims = { matchId, uid, peerUid, slot, ranked, exp: now + ttlMs }
+// `replayId` and `mock` are left out of the ticket when they are undefined.
+function createMatchTicket(
+    { matchId, uid, peerUid, slot, ranked, replayId, mock },
+    secret,
+    now = Date.now(),
+    ttlMs = TICKET_TTL_MS
+) {
+    const claims = { matchId, uid, peerUid, slot, ranked, replayId, mock, exp: now + ttlMs }
     const body = Buffer.from(JSON.stringify(claims)).toString('base64url')
     return `${body}.${sign(body, secret)}`
 }

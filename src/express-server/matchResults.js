@@ -1,6 +1,7 @@
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
 const { getCharacterByCode, parseMatchData } = require('./data')
 const { notifyProfileChanged } = require('./socketNotifier')
+const { MOCK_PLAYER } = require('./mockPlayers')
 const { InvalidRequestError } = require('./routeHelpers')
 const { calculateNewElo } = require('./utils')
 const { requireMatchSecret, verifyMatchTicket } = require('../shared/match-ticket')
@@ -38,6 +39,8 @@ function readReport(body, uid) {
 
     return {
         matchId: claims.matchId,
+        replayId: claims.replayId ?? null,
+        mock: claims.mock === true,
         game,
         uid,
         players: claims.slot === 0 ? [claims.uid, claims.peerUid] : [claims.peerUid, claims.uid],
@@ -76,6 +79,8 @@ function buildSession(existing, report, names, confirmed) {
 
     return {
         sessionId: report.matchId,
+        replayId: report.replayId ?? existing?.replayId ?? null,
+        ...(report.mock && { mock: true }),
         player1: report.players[0],
         player2: report.players[1],
         player1Name: names[0],
@@ -94,6 +99,8 @@ function writeHistory(transaction, session) {
     }
     const summary = {
         sessionId: session.sessionId,
+        replayId: session.replayId,
+        ...(session.mock && { mock: true }),
         player1Name: session.player1Name,
         player2Name: session.player2Name,
         player1Uid: session.player1,
@@ -108,6 +115,7 @@ function writeHistory(transaction, session) {
 
     transaction.set(db.collection('global-matches').doc(session.sessionId), session)
     for (const uid of [session.player1, session.player2]) {
+        if (uid === MOCK_PLAYER.uid) continue
         const ref = db.collection('recent-matches').doc(uid).collection('sessions').doc(session.sessionId)
         transaction.set(ref, summary)
     }
@@ -184,9 +192,27 @@ function writeGlobalStats(transaction, report) {
     }
 }
 
+// Only the player's own history changes: a mock match must never move ratings, the leaderboard or global stats.
+function saveMockResult(report) {
+    return db.runTransaction(async (transaction) => {
+        const session = await transaction.get(db.collection('global-matches').doc(report.matchId))
+        const existing = session.exists ? session.data() : null
+        if (existing?.matches.some((match) => match.game === report.game)) return 'duplicate'
+
+        const user = await transaction.get(db.collection('users').where('uid', '==', report.uid).limit(1))
+        if (user.empty) throw new InvalidRequestError('the player needs an account')
+        const userName = user.docs[0].data().userName ?? null
+        const names = report.players.map((uid) => (uid === MOCK_PLAYER.uid ? MOCK_PLAYER.userName : userName))
+        writeHistory(transaction, buildSession(existing, report, names, true))
+        return 'confirmed'
+    })
+}
+
 // Elo only moves once both players report the same winner, or the loser reports the loss.
 async function reportMatchResult(body, uid) {
     const report = readReport(body, uid)
+    if (report.mock) return saveMockResult(report)
+
     const resultRef = db.collection('match-results').doc(`${report.matchId}-g${report.game}`)
     const sessionRef = db.collection('global-matches').doc(report.matchId)
 
