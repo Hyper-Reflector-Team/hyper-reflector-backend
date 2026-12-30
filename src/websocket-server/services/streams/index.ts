@@ -9,6 +9,8 @@ import { createRateLimiter } from '../rate-limit';
 import { closeSession, openSender, openViewer, readPath, waitUntilReady } from './media-server';
 import { addUsage, isBudgetNearlySpent, isBudgetSpent } from './usage';
 
+const { isTestAccount } = require('../../../shared/mock-players');
+
 const MAX_OFFER_LENGTH = 20_000;
 const START_TIMEOUT_MS = 20_000;
 /** How long a player keeps sending after the last viewer leaves. */
@@ -46,6 +48,10 @@ const settings = new Map<string, Settings>();
 const streams = new Map<string, Stream>();
 /** Match -> players who were cut off. Outlives the stream, so they can't just start again. */
 const cutOff = new Map<string, Set<string>>();
+/** Mock match -> the test account running it on their own PC. Only they can stream and watch it. */
+const mockMatches = new Map<string, string>();
+/** The media server only accepts ids like this. */
+const MATCH_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const watchLimiter = createRateLimiter(30, 60_000);
 let onStreamsChanged = () => {};
 
@@ -78,6 +84,7 @@ function allowsStreaming(uid: string) {
 }
 
 function mayStream(uid: string, matchId: string) {
+    if (mockMatches.has(matchId)) return STREAMS_ENABLED && mockMatches.get(matchId) === uid;
     const match = activeMatches.get(matchId);
     return (
         STREAMS_ENABLED &&
@@ -143,7 +150,7 @@ async function publish(uid: string, matchId: string, sdp: string) {
         const session = await openSender(matchId, sdp);
         if (!isCurrent()) return closeSession(session.url);
         sender.session = session.url;
-        send(uid, { type: 'stream-answer', matchId, sdp: session.answer });
+        send(uid, { type: 'stream-answer', matchId, role: 'sender', sdp: session.answer });
 
         const isReady = await waitUntilReady(matchId, isCurrent);
         if (!isCurrent()) return;
@@ -157,6 +164,12 @@ async function publish(uid: string, matchId: string, sdp: string) {
         console.warn('Could not start a stream:', error.message);
         replaceSender(stream, sender, 'failed');
     }
+}
+
+/** The server never sees a mock match start, so its first offer registers it. */
+function registerMock(uid: string, matchId: string) {
+    if (!isTestAccount(uid) || !MATCH_ID.test(matchId) || activeMatches.has(matchId) || mockMatches.has(matchId)) return;
+    mockMatches.set(matchId, uid);
 }
 
 function offer(uid: string, matchId: string) {
@@ -181,6 +194,7 @@ export function endStream(matchId: string) {
     const stream = streams.get(matchId);
     if (!stream) return;
     streams.delete(matchId);
+    mockMatches.delete(matchId);
     clearTimeout(stream.idleTimer);
     const { viewers } = stream;
     stopSender(stream, 'ended');
@@ -192,13 +206,21 @@ export function endStream(matchId: string) {
 
 // ── Watching ─────────────────────────────────────────────────────────────────
 
-function whyRefused(uid: string, matchId: string): Refusal | null {
+/** Whether this match is something this user could watch at all. */
+function whyPrivate(uid: string, matchId: string): Refusal | null {
+    if (mockMatches.has(matchId)) return mockMatches.get(matchId) === uid ? null : 'not-streamed';
     const match = activeMatches.get(matchId);
+    if (!match || match.players.some((player) => player.uid === uid)) return 'not-streamed';
+    return lobbyMeta.get(match.lobbyId)?.isPrivate && !lobbies.get(match.lobbyId)?.has(uid) ? 'private' : null;
+}
+
+function whyRefused(uid: string, matchId: string): Refusal | null {
     const stream = streams.get(matchId);
     if (!STREAMS_ENABLED) return 'unavailable';
     if (watchLimiter.isBlocked(uid)) return 'too-many-tries';
-    if (!match || !stream?.ready.length || match.players.some((player) => player.uid === uid)) return 'not-streamed';
-    if (lobbyMeta.get(match.lobbyId)?.isPrivate && !lobbies.get(match.lobbyId)?.has(uid)) return 'private';
+    if (!stream?.ready.length) return 'not-streamed';
+    const reason = whyPrivate(uid, matchId);
+    if (reason) return reason;
     if (stream.viewers.has(uid)) return null;
     if (stream.viewers.size >= (isBudgetNearlySpent() ? Math.ceil(MAX_STREAM_VIEWERS / 2) : MAX_STREAM_VIEWERS)) return 'full';
     if (stream.sender) return null;
@@ -233,7 +255,7 @@ async function joinStream(uid: string, matchId: string, sdp: string) {
         if (stream.sender !== sender || stream.viewers.get(uid) !== viewer) return closeSession(session.url);
         closeSession(viewer.session);
         viewer.session = session.url;
-        send(uid, { type: 'stream-answer', matchId, sdp: session.answer });
+        send(uid, { type: 'stream-answer', matchId, role: 'viewer', sdp: session.answer });
     } catch (error: any) {
         console.warn('Could not add a viewer:', error.message);
         // While the sender is being replaced this is expected, and the viewer gets another turn.
@@ -280,6 +302,7 @@ export async function handleStreamMessage(uid: string, message: StreamMessage) {
 
     switch (message.type) {
         case 'stream-offer':
+            if (message.mock === true) registerMock(uid, matchId);
             return offer(uid, matchId);
         case 'stream-withdraw':
             return withdraw(uid, matchId);
@@ -322,7 +345,7 @@ if (STREAMS_ENABLED) {
     setInterval(() => {
         for (const matchId of cutOff.keys()) if (!activeMatches.has(matchId)) cutOff.delete(matchId);
         for (const stream of [...streams.values()]) {
-            if (!activeMatches.has(stream.matchId)) {
+            if (!activeMatches.has(stream.matchId) && !mockMatches.has(stream.matchId)) {
                 endStream(stream.matchId);
                 continue;
             }

@@ -1,6 +1,6 @@
 const { getAuth } = require('firebase-admin/auth')
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
-const { isTestAccount } = require('./mockPlayers')
+const { isTestAccount } = require('../shared/mock-players')
 const { searchPlayers } = require('./playerNames')
 
 // firebase related commands

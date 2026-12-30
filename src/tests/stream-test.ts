@@ -1,10 +1,13 @@
 // Runs the websocket server against a stand-in media server.
 import { ChildProcess, spawn } from 'child_process';
+import { randomUUID } from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
 import WebSocket from 'ws';
+
+const { TEST_ACCOUNT } = require('../shared/mock-players');
 
 const PORT = Number(process.env.TEST_STREAM_PORT ?? 3980);
 const SETTLE_MS = 150;
@@ -154,6 +157,28 @@ async function testWatching() {
     check('the match ending ends the stream', last(viewer).type === 'stream-ended' && last(p2).reason === 'ended' && !openOn(matchId, 'whip').length);
 }
 
+async function testMockMatches() {
+    const [tester, other] = [await connect(TEST_ACCOUNT), await connect('no-tester')];
+    const matchId = randomUUID();
+    await send(other, { type: 'stream-offer', matchId, mock: true });
+    check('only test accounts can stream mock matches', last(other)?.reason === 'not-allowed');
+    await send(tester, { type: 'stream-offer', matchId: `${matchId}/..`, mock: true });
+    check('odd match ids are refused', last(tester)?.reason === 'not-allowed');
+
+    await send(tester, { type: 'stream-offer', matchId, mock: true });
+    await send(other, { type: 'stream-watch', matchId });
+    check('nobody else can watch a mock match', last(other).reason === 'not-streamed');
+    await send(tester, { type: 'stream-watch', matchId });
+    await goLive(tester, matchId);
+    const answer = tester.messages.find((m) => m.type === 'stream-answer');
+    await send(tester, { type: 'stream-join', matchId, sdp: 'viewer-offer' });
+    check('the tester sends and watches it', answer?.role === 'sender' && last(tester).role === 'viewer');
+    await sleep(700);
+    check('it keeps running', openOn(matchId, 'whip').length === 1 && openOn(matchId, 'whep').length === 1);
+    await send(tester, { type: 'stream-withdraw', matchId });
+    check('it ends with the match', openOn(matchId, 'whip').length === 0 && last(tester).type === 'stream-ended');
+}
+
 async function testTrouble() {
     const { p1, p2, matchId } = await match('trouble', [true, false], [true, false]);
     await send(p1, { type: 'stream-offer', matchId });
@@ -261,6 +286,7 @@ async function main() {
     try {
         await testConsent();
         await testWatching();
+        await testMockMatches();
         await testTrouble();
         await testLeaving();
         await testLimits();

@@ -1,5 +1,5 @@
 const { randomUUID } = require('crypto')
-const { MOCK_PLAYER, isTestAccount } = require('./mockPlayers')
+const { MOCK_PLAYER, isTestAccount } = require('../shared/mock-players')
 const { InvalidRequestError } = require('./routeHelpers')
 const { createMatchTicket, requireMatchSecret } = require('../shared/match-ticket')
 const { startRecording } = require('../shared/replay-appliance')

@@ -157,7 +157,7 @@ export type SignalMessage =
     | { type: 'code-cancel' }
     | { type: 'spectate-request'; matchId: string; uid: string }
     | { type: 'stream-settings'; streamMatches: boolean; allowOpponent: boolean }
-    | { type: 'stream-offer'; matchId: string }
+    | { type: 'stream-offer'; matchId: string; mock?: boolean }
     | { type: 'stream-withdraw'; matchId: string }
     | { type: 'stream-publish'; matchId: string; sdp: string }
     | { type: 'stream-watch'; matchId: string }
