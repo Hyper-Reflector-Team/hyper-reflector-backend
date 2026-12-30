@@ -27,7 +27,11 @@ run_pm2() {
     if [ "$(id -un)" = "$APP_USER" ]; then
         (cd "$REPO" && pm2 "$@")
     else
-        runuser -l "$APP_USER" -c "cd $(printf %q "$REPO") && pm2$(printf ' %q' "$@")"
+        # A clean environment, so nothing of root's ends up in the services. Not a login shell: that runs the user's profile.
+        local home
+        home="$(getent passwd "$APP_USER" | cut -d: -f6)"
+        (cd "$REPO" && runuser -u "$APP_USER" -- env -i HOME="$home" USER="$APP_USER" LOGNAME="$APP_USER" \
+            PATH="$PATH" TERM="${TERM:-dumb}" LANG="${LANG:-C.UTF-8}" pm2 "$@")
     fi
 }
 
