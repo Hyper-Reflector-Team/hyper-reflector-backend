@@ -19,7 +19,8 @@ const replayDoc = (replayId) => db.collection('replays').doc(String(replayId))
 const fileOf = (replayId) => path.join(REPLAY_DIR, `${replayId}.replay`)
 
 let loading = null
-const finished = new Set()
+/** The size of every replay known to be finished. */
+const finished = new Map()
 
 /** Read from the database once, then kept up to date here, because only this process changes it. */
 function loadReplays() {
@@ -64,7 +65,7 @@ async function isFinished(replayId) {
         if (size <= FOOTER_BYTES) return false
         const { buffer } = await file.read(Buffer.alloc(FOOTER_BYTES), 0, FOOTER_BYTES, size - FOOTER_BYTES)
         if (buffer.readBigUInt64LE() !== BigInt(size)) return false
-        finished.add(replayId)
+        finished.set(replayId, size)
         return true
     } catch (error) {
         if (error.code !== 'ENOENT') console.error(`could not read replay ${replayId}`, error)
@@ -75,7 +76,11 @@ async function isFinished(replayId) {
 }
 
 const canSee = ({ mock, player1Uid, player2Uid }, uid) => !mock || player1Uid === uid || player2Uid === uid
-const describe = ({ match, viewers }) => ({ ...match, id: match.sessionId, replay: { id: match.replayId, views: viewers.size } })
+const describe = ({ match, viewers }) => ({
+    ...match,
+    id: match.sessionId,
+    replay: { id: match.replayId, views: viewers.size, size: finished.get(match.replayId) },
+})
 
 /** Newest first. The cursor is the id of the last replay on the previous page. */
 async function listReplays({ query, cursor }, uid) {

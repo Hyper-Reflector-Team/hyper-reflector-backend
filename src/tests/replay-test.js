@@ -69,9 +69,9 @@ const viewsOf = async (replayId) => (await list('kuro')).matches.find((match) =>
 
 const tests = {
     async 'finished matches are listed newest first with their score'() {
-        const [first, second] = [await play('kuro', 'kuma'), await play('kuma', 'daigo')]
+        const [first, second] = [await play('kuro', 'kuma'), await play('kuma', 'daigo', { size: 64 })]
         const { matches } = await list('stranger')
-        assert.deepStrictEqual(matches.map((match) => match.replay), [{ id: second, views: 0 }, { id: first, views: 0 }])
+        assert.deepStrictEqual(matches.map((match) => match.replay), [{ id: second, views: 0, size: 64 }, { id: first, views: 0, size: 40 }])
         const { player1Name, player2Name, p1Wins, p2Wins, sessionId, id, viewers } = matches[1]
         assert.deepStrictEqual([player1Name, player2Name, p1Wins, p2Wins, id, viewers], ['Kuro', 'Kuma', 0, 1, sessionId, undefined])
     },
@@ -142,7 +142,7 @@ const tests = {
         const shown = (await api.withReplays([...matches, { id: 'old' }])).map(({ replayId, replay }) => [replayId, replay])
         assert.deepStrictEqual(
             shown.sort((a, b) => a[0] - b[0]).slice(0, 2),
-            [[ready, { id: ready, views: 0 }], [running, undefined]]
+            [[ready, { id: ready, views: 0, size: 40 }], [running, undefined]]
         )
     },
     async 'replays are deleted after a week'() {
