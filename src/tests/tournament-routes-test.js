@@ -252,6 +252,50 @@ const tests = {
         await refused(two.org('update', { format: 'double-elim' }), 400, /at least 3/)
         assert.strictEqual((await two.view()).tournament.format, 'single-elim')
     },
+    async 'scores are checked, kept, and removed with the result'() {
+        const t = await setUp('double-elim', ['A', 'B', 'C', 'D'], { bestOf: 3, finalsBestOf: 5 })
+        const report = (match, slotNum, score) =>
+            t.org('report-match', { matchId: match.id, winnerUid: match[`slot${slotNum}`].uid, score })
+        await ok(t.org('start'))
+        const first = await t.ready()
+        const bad = [[3, 1], [1, 2], [2, 2], [2, -1], [2, 0.5], [2], ['2', 0], 'x', { 0: 2, 1: 0 }, [2, null]]
+        for (const score of bad) await refused(report(first, 1, score), 400, /needs 2 games in a best of 3/)
+        await ok(report(first, 2, [1, 2]))
+        const find = async (id) => (await t.view()).matches.find((m) => m.id === id)
+        assert.deepStrictEqual((await find(first.id)).score, [1, 2])
+        await ok(t.org('revert-match', { matchId: first.id }))
+        assert.strictEqual((await find(first.id)).score, null)
+        for (let match = await t.ready(); match; match = await t.ready()) {
+            const isFinal = ['w-r2-m1', 'l-r2-m1', 'gf1'].includes(match.id)
+            await refused(report(match, 1, isFinal ? [2, 0] : [3, 0]), 400, /The winner needs/)
+            await ok(match.id === 'gf1' ? report(match, 1) : report(match, 1, isFinal ? [3, 2] : [2, 1]))
+        }
+        assert.strictEqual((await find('gf1')).score, null)
+
+        const single = await setUp('single-elim', ['A', 'B'])
+        await ok(single.org('start'))
+        const only = await single.ready()
+        await ok(single.org('report-match', { matchId: only.id, winnerUid: only.slot1.uid, score: [9, 9] }))
+        assert.strictEqual((await single.view()).matches[0].score, null)
+        for (const length of [0, 2, 9, '3', null]) await refused(t.org('update', { bestOf: length }), 400, /Unknown match length/)
+        await refused(t.org('update', { finalsBestOf: 4 }), 400, /Unknown match length/)
+        await ok(t.org('update', { finalsBestOf: null }))
+    },
+    async 'only links to Twitch and YouTube are kept'() {
+        const t = await setUp('single-elim', [], { streams: ['twitch.tv/SomeOne?x=1', 'https://youtu.be/jfKfPfyJRdk?t=5'] })
+        const streams = async () => (await t.view()).tournament.streams
+        assert.deepStrictEqual(await streams(), ['https://www.twitch.tv/someone', 'https://www.youtube.com/watch?v=jfKfPfyJRdk'])
+        const bad = ['https://evil.test/twitch.tv/a', 'https://twitch.tv.evil.test/abc', 'javascript:alert(1)', 'https://www.twitch.tv/directory',
+            'https://www.youtube.com/@someone/live', 'https://user@evil.test', '', null, 5, { a: 1 }, 'x'.repeat(400)]
+        for (const link of bad) await refused(t.org('update', { streams: [link] }), 400, /Twitch or YouTube/)
+        await refused(t.org('update', { streams: 'twitch.tv/abc' }), 400, /up to 4/)
+        await refused(t.org('update', { streams: Array(5).fill('twitch.tv/abc') }), 400, /up to 4/)
+        await refused(t.as('kuro', 'update', { streams: [] }), 403, /Only the organizer/)
+        await ok(t.org('update', { streams: ['twitch.tv/abc', 'https://m.twitch.tv/ABC'] }))
+        assert.deepStrictEqual(await streams(), ['https://www.twitch.tv/abc'])
+        await ok(t.org('update', { streams: [] }))
+        assert.deepStrictEqual(await streams(), [])
+    },
     async 'details are checked'() {
         const create = (details) => post('org', 'create', { name: 'Cup', format: 'single-elim', ...details })
         await refused(create({ name: ' ' }), 400, /name is required/)

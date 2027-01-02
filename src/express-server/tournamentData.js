@@ -4,6 +4,7 @@ const { isDeepStrictEqual } = require('util')
 const engine = require('./tournamentEngine')
 const { InvalidRequestError } = require('./routeHelpers')
 const { createCache } = require('./tournamentCache')
+const { cleanStreamLink } = require('./streamLinks')
 const { notifyTournamentChanged } = require('./socketNotifier')
 
 const db = getFirestore()
@@ -18,6 +19,7 @@ const MAX_DESCRIPTION_LENGTH = 200
 const MAX_GUEST_NAME_LENGTH = 32
 const MAX_SHORT_TEXT_LENGTH = 64
 const MAX_MOCK_PLAYERS = 64
+const MAX_STREAMS = 4
 const DEFAULT_ELO = 1200
 
 const viewCache = createCache()
@@ -44,6 +46,9 @@ const toPublicTournament = (id, data) => ({
     format: data.format,
     organizerUid: data.organizerUid,
     maxParticipants: data.maxParticipants,
+    bestOf: data.bestOf ?? 1,
+    finalsBestOf: data.finalsBestOf ?? null,
+    streams: data.streams ?? [],
     status: data.status,
     startDate: data.startDate ?? null,
     timezone: data.timezone ?? null,
@@ -257,6 +262,20 @@ function cleanDetails(input) {
         if (max !== null && (!Number.isInteger(max) || max < 2 || max > 256)) refuse('The player limit must be from 2 to 256')
         details.maxParticipants = max
     }
+    if (input.bestOf !== undefined) {
+        if (!engine.BEST_OF.includes(input.bestOf)) refuse('Unknown match length')
+        details.bestOf = input.bestOf
+    }
+    if (input.finalsBestOf !== undefined) {
+        if (input.finalsBestOf !== null && !engine.BEST_OF.includes(input.finalsBestOf)) refuse('Unknown match length')
+        details.finalsBestOf = input.finalsBestOf
+    }
+    if (input.streams !== undefined) {
+        if (!Array.isArray(input.streams) || input.streams.length > MAX_STREAMS) refuse(`There can be up to ${MAX_STREAMS} streams`)
+        const links = input.streams.map(cleanStreamLink)
+        if (links.includes(null)) refuse('Streams must be links to Twitch or YouTube')
+        details.streams = [...new Set(links)]
+    }
     return details
 }
 
@@ -276,7 +295,7 @@ const requireFutureStart = (startDate) => {
 
 async function createTournament(input, organizerUid) {
     if (!Object.hasOwn(engine.MAX_PLAYERS, input.format)) refuse('Unknown format')
-    const details = cleanDetails({ name: '', description: '', gameName: '', maxParticipants: null, startDate: null, timezone: null, ...input })
+    const details = cleanDetails({ name: '', description: '', gameName: '', maxParticipants: null, startDate: null, timezone: null, bestOf: 1, finalsBestOf: null, streams: [], ...input })
     requireFutureStart(details.startDate)
 
     const ref = tournamentsRef.doc()
@@ -420,10 +439,12 @@ const assignSlot = (tournamentId, { matchId, slotNum, uid }, organizerUid) =>
         return { matches: engine.assignSlot(state.matches, matchId, slotNum, player, canReport).matches }
     })
 
-const reportMatch = (tournamentId, matchId, winnerUid, organizerUid) =>
+const reportMatch = (tournamentId, { matchId, winnerUid, score }, organizerUid) =>
     changeAsOrganizer(tournamentId, organizerUid, (state) => {
         requireStatus(state, ['in_progress'])
-        const { matches, completed, placements } = engine.advanceMatch(state.matches, matchId, winnerUid)
+        const match = state.matches.find((m) => m.id === matchId)
+        const checked = match && engine.checkScore(match, winnerUid, score, engine.getBestOf(state.tournament, state.matches, match))
+        const { matches, completed, placements } = engine.advanceMatch(state.matches, matchId, winnerUid, checked)
         if (!completed) return { matches }
         return { matches, placements, tournament: { status: 'completed', completedAt: FieldValue.serverTimestamp() } }
     })

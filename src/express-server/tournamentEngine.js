@@ -30,6 +30,7 @@ function makeMatch(id, bracketType, round, matchIndex) {
         slot2: null,
         winnerUid: null,
         loserUid: null,
+        score: null,
         status: 'pending',
         nextMatchId: null,
         nextMatchSlot: null,
@@ -175,21 +176,28 @@ function generateBracket(participants, format) {
 }
 
 /**
- * Best first. Level players are split by the matches between them, and share a rank if that is level too.
+ * Best first. Level players are split by the matches between them, then by games won and lost, and share a rank if
+ * that is level too.
  */
 function getStandings(matches) {
     const rows = new Map()
     for (const match of matches) {
         for (const slot of [match.slot1, match.slot2]) {
             if (slot && slot.uid && !rows.has(slot.uid)) {
-                rows.set(slot.uid, { uid: slot.uid, userName: slot.userName, wins: 0, losses: 0, rank: 1 })
+                rows.set(slot.uid, { uid: slot.uid, userName: slot.userName, wins: 0, losses: 0, gamesWon: 0, gamesLost: 0, rank: 1 })
             }
         }
     }
     const played = matches.filter(isPlayed)
-    for (const { winnerUid, loserUid } of played) {
+    for (const { slot1, slot2, winnerUid, loserUid, score } of played) {
         rows.get(winnerUid).wins++
         rows.get(loserUid).losses++
+        if (!score) continue
+        const [first, second] = [rows.get(slot1.uid), rows.get(slot2.uid)]
+        first.gamesWon += score[0]
+        first.gamesLost += score[1]
+        second.gamesWon += score[1]
+        second.gamesLost += score[0]
     }
 
     const table = [...rows.values()]
@@ -199,7 +207,10 @@ function getStandings(matches) {
             played.filter((m) => m.winnerUid === row.uid && rows.get(m.loserUid).wins === row.wins).length,
         ])
     )
-    const compare = (a, b) => b.wins - a.wins || winsAgainstLevel.get(b.uid) - winsAgainstLevel.get(a.uid)
+    const compare = (a, b) =>
+        b.wins - a.wins ||
+        winsAgainstLevel.get(b.uid) - winsAgainstLevel.get(a.uid) ||
+        b.gamesWon - b.gamesLost - (a.gamesWon - a.gamesLost)
     table.sort(compare)
     table.forEach((row, i) => {
         row.rank = i > 0 && compare(table[i - 1], row) === 0 ? table[i - 1].rank : i + 1
@@ -241,13 +252,34 @@ function getPlacements(matches) {
     return placements
 }
 
-function advanceMatch(existingMatches, matchId, winnerUid) {
+const BEST_OF = [1, 3, 5, 7]
+
+/** How many games the match can take. Finals can be longer than the rest. */
+function getBestOf(tournament, matches, match) {
+    const usual = tournament.bestOf ?? 1
+    if (!tournament.finalsBestOf || match.bracketType === 'round-robin') return usual
+    const isLastRound = !matches.some((m) => m.bracketType === match.bracketType && m.round > match.round)
+    return isLastRound || match.bracketType === 'grand-finals' ? tournament.finalsBestOf : usual
+}
+
+/** A score is the games won by slot 1 and slot 2. It can be left out, such as when someone did not show up. */
+function checkScore(match, winnerUid, score, bestOf) {
+    if (score == null || bestOf === 1) return null
+    const needed = Math.ceil(bestOf / 2)
+    const isScore = Array.isArray(score) && score.length === 2 && score.every((games) => Number.isInteger(games) && games >= 0)
+    const [won, lost] = !isScore ? [] : match.slot1?.uid === winnerUid ? score : [...score].reverse()
+    if (won !== needed || !(lost < needed)) throw new Error(`The winner needs ${needed} games in a best of ${bestOf}`)
+    return [score[0], score[1]]
+}
+
+function advanceMatch(existingMatches, matchId, winnerUid, score = null) {
     const matches = existingMatches.map((m) => ({ ...m }))
     const match = findMatch(matches, matchId)
     if (match.status !== 'ready') throw new Error(`Match ${matchId} is not ready to be reported (status: ${match.status})`)
 
     const winner = [match.slot1, match.slot2].find((slot) => slot && slot.uid && slot.uid === winnerUid)
     if (!winner) throw new Error(`${winnerUid} is not a participant in match ${matchId}`)
+    match.score = score
     finishMatch(matches, match, winner, winner === match.slot1 ? match.slot2 : match.slot1, 'reported')
 
     // Slot 1 of the grand final is the player who has not lost yet, so losing it leads to one more match.
@@ -389,6 +421,7 @@ function clearResult(matches, match) {
     if (match.nextLoserMatchId) clearSlot(matches, match.nextLoserMatchId, match.nextLoserMatchSlot, match.loserUid)
     match.winnerUid = null
     match.loserUid = null
+    match.score = null
 }
 
 function revertMatch(existingMatches, matchId) {
@@ -408,6 +441,9 @@ function revertMatch(existingMatches, matchId) {
 }
 
 module.exports = {
+    BEST_OF,
+    checkScore,
+    getBestOf,
     MAX_PLAYERS,
     generateBracket,
     getStandings,
