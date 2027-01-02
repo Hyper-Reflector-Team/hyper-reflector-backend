@@ -196,21 +196,31 @@ function writeGlobalStats(transaction, report) {
     }
 }
 
-// Only the player's own history changes: a mock match must never move ratings, the leaderboard or global stats.
+/** What a mock game would do to the player's Elo, on top of the earlier games of the same match. */
+function mockRatingChange(report, earlierMatches, accountElo) {
+    const slot = report.players.indexOf(report.uid)
+    const play = (elo, won) => calculateNewElo(elo, MOCK_PLAYER.accountElo, won)
+    const before = earlierMatches.reduce((elo, match) => play(elo, match.result === String(slot + 1)), accountElo || DEFAULT_ELO)
+    const won = report.winnerSlot === slot
+    return { uid: report.uid, before, after: play(before, won), won, opponentName: MOCK_PLAYER.userName }
+}
+
+// Only the player's own history changes, and they see the Elo they would have got: a mock match must never move ratings, the leaderboard or global stats.
 async function saveMockResult(report) {
-    const { status, match } = await db.runTransaction(async (transaction) => {
+    const { status, match, rating } = await db.runTransaction(async (transaction) => {
         const session = await transaction.get(db.collection('global-matches').doc(report.matchId))
         const existing = session.exists ? session.data() : null
         if (existing?.matches.some((match) => match.game === report.game)) return { status: 'duplicate' }
 
         const user = await transaction.get(db.collection('users').where('uid', '==', report.uid).limit(1))
         if (user.empty) throw new InvalidRequestError('the player needs an account')
-        const userName = user.docs[0].data().userName ?? null
+        const { userName = null, accountElo } = user.docs[0].data()
         const names = report.players.map((uid) => (uid === MOCK_PLAYER.uid ? MOCK_PLAYER.userName : userName))
         const match = writeHistory(transaction, buildSession(existing, report, names, true))
-        return { status: 'confirmed', match }
+        return { status: 'confirmed', match, rating: mockRatingChange(report, existing?.matches ?? [], accountElo) }
     })
     if (match) await rememberReplay(match)
+    if (rating) await notifyRatingsChanged({ matchId: report.matchId, game: report.game, players: [rating] })
     return status
 }
 

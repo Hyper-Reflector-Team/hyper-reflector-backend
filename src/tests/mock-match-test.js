@@ -9,6 +9,7 @@ const SECRET = 'stub-match-secret-'.repeat(2)
 const ME = 'LcPLpfKXB0ON0UoIP9esWe73UJu2'
 const GAME = 'sfiii3nr1'
 const requests = []
+const ratings = []
 let answer
 let api
 
@@ -17,7 +18,12 @@ const load = Module._load
 Module._load = function (request, ...rest) {
     if (request === 'firebase-admin/firestore') return { getFirestore: () => db, FieldValue }
     if (request === 'firebase-admin/auth') return { getAuth: () => ({}) }
-    if (request === 'axios') return { post: async () => assert.fail('a mock match announced a profile change') }
+    if (request === 'axios') return { 
+        post: async (url, body) => {
+            assert.ok(url.endsWith('/internal/ratings-changed'), 'a mock match announced a profile change')
+            ratings.push(body)
+        },
+    }
     return load.call(this, request, ...rest)
 }
 
@@ -100,6 +106,17 @@ const tests = {
             [`global-matches/${matchId}`, `recent-matches/${ME}/sessions/${matchId}`, 'replays/1798594993692', 'users/me']
         )
     },
+    async 'I am told the Elo I would have got, adding up over the games of a match'() {
+        const { matchId, ticket } = await start({ playerSlot: 1 })
+        await report(ticket, 2)
+        await report(ticket, 1, 2)
+        await report(ticket, 1, 2)
+        assert.deepStrictEqual(ratings, [
+            { matchId, game: 1, players: [{ uid: ME, before: 1200, after: 1229, won: true, opponentName: 'Mock Opponent' }] },
+            { matchId, game: 2, players: [{ uid: ME, before: 1229, after: 1226, won: false, opponentName: 'Mock Opponent' }] },
+        ])
+        assert.strictEqual(db.read('users/me').accountElo, 1200)
+    },
     async 'someone else cannot use my ticket'() {
         const { ticket } = await start()
         await assert.rejects(report(ticket, 1, 1, 'stranger'), /ticket/)
@@ -135,6 +152,7 @@ async function main() {
         db.docs.clear()
         db.seed('users/me', { uid: ME, userName: 'Me', accountElo: 1200 })
         requests.length = 0
+        ratings.length = 0
         answer = granted(1798594993692)
         try {
             await test()
