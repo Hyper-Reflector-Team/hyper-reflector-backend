@@ -275,8 +275,15 @@ const tests = {
         const single = await setUp('single-elim', ['A', 'B'])
         await ok(single.org('start'))
         const only = await single.ready()
-        await ok(single.org('report-match', { matchId: only.id, winnerUid: only.slot1.uid, score: [9, 9] }))
-        assert.strictEqual((await single.view()).matches[0].score, null)
+        const reportSingle = (score) => single.org('report-match', { matchId: only.id, winnerUid: only.slot1.uid, score })
+        for (const score of [[9, 9], [0, 1], [100, 1], [2, -1], [1, 0.5], [1], 'x']) {
+            await refused(reportSingle(score), 400, /needs more games than the other player/)
+        }
+        for (const score of [[3, 1], [99, 98], null]) {
+            await ok(reportSingle(score))
+            assert.deepStrictEqual((await single.view()).matches[0].score, score)
+            await ok(single.org('revert-match', { matchId: only.id }))
+        }
         for (const length of [0, 2, 9, '3', null]) await refused(t.org('update', { bestOf: length }), 400, /Unknown match length/)
         await refused(t.org('update', { finalsBestOf: 4 }), 400, /Unknown match length/)
         await ok(t.org('update', { finalsBestOf: null }))

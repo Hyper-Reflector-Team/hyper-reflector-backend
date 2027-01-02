@@ -306,12 +306,19 @@ function getBestOf(tournament, matches, match) {
     return isLastRound || match.bracketType === 'grand-finals' ? tournament.finalsBestOf : usual
 }
 
-/** A score is the games won by slot 1 and slot 2. It can be left out, such as when someone did not show up. */
+/** The most wins one player can have when the match has no set length. */
+const MAX_GAMES = 99
+
+/** A score is the games won by slot 1 and slot 2. Without a set length, any score with a winner is fine. It can be left out, such as when someone did not show up. */
 function checkScore(match, winnerUid, score, bestOf) {
-    if (score == null || bestOf === 1) return null
-    const needed = Math.ceil(bestOf / 2)
+    if (score == null) return null
     const isScore = Array.isArray(score) && score.length === 2 && score.every((games) => Number.isInteger(games) && games >= 0)
     const [won, lost] = !isScore ? [] : match.slot1?.uid === winnerUid ? score : [...score].reverse()
+    if (bestOf === 1) {
+        if (!(won > lost && won <= MAX_GAMES)) throw new Error(`The winner needs more games than the other player, up to ${MAX_GAMES}`)
+        return [score[0], score[1]]
+    }
+    const needed = Math.ceil(bestOf / 2)
     if (won !== needed || !(lost < needed)) throw new Error(`The winner needs ${needed} games in a best of ${bestOf}`)
     return [score[0], score[1]]
 }
