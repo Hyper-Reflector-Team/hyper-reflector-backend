@@ -44,7 +44,6 @@ const toPublicTournament = (id, data) => ({
     id,
     name: data.name,
     description: data.description,
-    location: data.location ?? '',
     country: data.country ?? null,
     gameName: data.gameName,
     format: data.format,
@@ -270,7 +269,6 @@ function cleanDetails(input) {
     if (input.description !== undefined) {
         details.description = cleanText(input.description, MAX_DESCRIPTION_LENGTH, 'The description')
     }
-    if (input.location !== undefined) details.location = cleanText(input.location, MAX_SHORT_TEXT_LENGTH, 'The location')
     if (input.country !== undefined) {
         if (input.country !== null && (typeof input.country !== 'string' || !/^[A-Z]{2}$/.test(input.country))) refuse('Unknown country')
         details.country = input.country
@@ -323,7 +321,7 @@ const requireFutureStart = (startDate) => {
 
 async function createTournament(input, organizerUid) {
     if (!Object.hasOwn(engine.MAX_PLAYERS, input.format)) refuse('Unknown format')
-    const details = cleanDetails({ name: '', description: '', location: '', country: null, gameName: '', maxParticipants: null, startDate: null, timezone: null, bestOf: 1, finalsBestOf: null, poolSize: null, streams: [], ...input })
+    const details = cleanDetails({ name: '', description: '', country: null, gameName: '', maxParticipants: null, startDate: null, timezone: null, bestOf: 1, finalsBestOf: null, poolSize: null, streams: [], ...input })
     requireFutureStart(details.startDate)
 
     const ref = tournamentsRef.doc()

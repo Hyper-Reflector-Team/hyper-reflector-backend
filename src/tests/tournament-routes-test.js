@@ -415,7 +415,6 @@ const tests = {
         await refused(create({ name: undefined }), 400, /name is required/)
         await refused(create({ name: 'x'.repeat(49) }), 400, /up to 48/)
         await refused(create({ description: 'x'.repeat(201) }), 400, /up to 200/)
-        await refused(create({ location: 'x'.repeat(65) }), 400, /up to 64/)
         for (const country of ['jp', 'Japan', 5, ['JP'], '']) await refused(create({ country }), 400, /Unknown country/)
         await refused(create({ format: 'constructor' }), 400, /Unknown format/)
         await refused(create({ startDate: 'soon' }), 400, /not a date/)
@@ -425,17 +424,13 @@ const tests = {
         await ok(t.org('update', { name: 'New', status: 'completed', organizerUid: 'kuro' }))
         const { tournament } = await t.view()
         assert.deepStrictEqual([tournament.name, tournament.status, tournament.organizerUid], ['New', 'registration_open', 'org'])
-        const place = async () => {
-            const { location, country } = (await t.view()).tournament
-            return [location, country]
-        }
-        assert.deepStrictEqual(await place(), ['', null])
-        await ok(t.org('update', { location: ' Las Vegas ', country: 'US' }))
-        assert.deepStrictEqual(await place(), ['Las Vegas', 'US'])
+        const country = async () => (await t.view()).tournament.country
+        assert.strictEqual(await country(), null)
+        await ok(t.org('update', { country: 'US' }))
         await ok(t.org('update', { name: 'Newer' }))
-        assert.deepStrictEqual(await place(), ['Las Vegas', 'US'])
+        assert.strictEqual(await country(), 'US')
         await ok(t.org('update', { country: null }))
-        assert.deepStrictEqual(await place(), ['Las Vegas', null])
+        assert.strictEqual(await country(), null)
     },
     async 'every change is announced to open apps, refused ones are not'() {
         const t = await setUp()
