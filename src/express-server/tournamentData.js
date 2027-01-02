@@ -49,6 +49,7 @@ const toPublicTournament = (id, data) => ({
     maxParticipants: data.maxParticipants,
     bestOf: data.bestOf ?? 1,
     finalsBestOf: data.finalsBestOf ?? null,
+    poolSize: data.poolSize ?? null,
     streams: data.streams ?? [],
     status: data.status,
     startDate: data.startDate ?? null,
@@ -201,7 +202,7 @@ function writeHistory(tx, tournamentId, tournament, registrations, placements) {
 }
 
 const buildBracket = (tournament, registrations) =>
-    engine.generateBracket(registrations.map(({ uid, userName }) => ({ uid, userName })), tournament.format).matches
+    engine.generateBracket(registrations.map(({ uid, userName }) => ({ uid, userName })), tournament.format, tournament.poolSize).matches
 
 /** New players or seeds change a bracket that was already made but not started. */
 const withPlayers = (tournament, registrations) => ({
@@ -271,6 +272,10 @@ function cleanDetails(input) {
         if (input.finalsBestOf !== null && !engine.BEST_OF.includes(input.finalsBestOf)) refuse('Unknown match length')
         details.finalsBestOf = input.finalsBestOf
     }
+    if (input.poolSize !== undefined) {
+        if (input.poolSize !== null && !engine.POOL_SIZES.includes(input.poolSize)) refuse('Unknown pool size')
+        details.poolSize = input.poolSize
+    }
     if (input.streams !== undefined) {
         if (!Array.isArray(input.streams) || input.streams.length > MAX_STREAMS) refuse(`There can be up to ${MAX_STREAMS} streams`)
         const links = input.streams.map(cleanStreamLink)
@@ -281,13 +286,13 @@ function cleanDetails(input) {
 }
 
 /** Makes the bracket again if there is one. Results would be lost, so it is too late once there are any. */
-function changeFormat({ tournament, registrations, matches }, format) {
+function changeFormat({ tournament, registrations, matches }, { format, poolSize }) {
     if (!Object.hasOwn(engine.MAX_PLAYERS, format)) refuse('Unknown format')
     if (!NOT_FINISHED.includes(tournament.status) || matches.some((m) => m.status === 'reported')) {
-        refuse('The bracket type cannot be changed once results are in')
+        refuse('The bracket type and pools cannot be changed once results are in')
     }
     if (registrations.length > engine.MAX_PLAYERS[format]) refuse(`This format allows up to ${engine.MAX_PLAYERS[format]} players`)
-    return matches.length ? { matches: buildBracket({ format }, registrations) } : {}
+    return matches.length ? { matches: buildBracket({ format, poolSize }, registrations) } : {}
 }
 
 const requireFutureStart = (startDate) => {
@@ -296,7 +301,7 @@ const requireFutureStart = (startDate) => {
 
 async function createTournament(input, organizerUid) {
     if (!Object.hasOwn(engine.MAX_PLAYERS, input.format)) refuse('Unknown format')
-    const details = cleanDetails({ name: '', description: '', gameName: '', maxParticipants: null, startDate: null, timezone: null, bestOf: 1, finalsBestOf: null, streams: [], ...input })
+    const details = cleanDetails({ name: '', description: '', gameName: '', maxParticipants: null, startDate: null, timezone: null, bestOf: 1, finalsBestOf: null, poolSize: null, streams: [], ...input })
     requireFutureStart(details.startDate)
 
     const ref = tournamentsRef.doc()
@@ -335,9 +340,12 @@ const updateTournament = (tournamentId, input, organizerUid) =>
             requireFutureStart(details.startDate)
         }
         let remade = {}
-        if (input.format !== undefined && input.format !== tournament.format) {
-            remade = changeFormat(state, input.format)
-            details.format = input.format
+        const format = input.format ?? tournament.format
+        const oldPoolSize = tournament.poolSize ?? null
+        const poolSize = details.poolSize === undefined ? oldPoolSize : details.poolSize
+        if (format !== tournament.format || poolSize !== oldPoolSize) {
+            remade = changeFormat(state, { format, poolSize })
+            details.format = format
         }
         return Object.keys(details).length ? { tournament: details, ...remade } : {}
     })

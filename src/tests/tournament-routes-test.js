@@ -325,6 +325,24 @@ const tests = {
         assert.strictEqual((await searchUsers('ku', 1)).users.length, 1)
         for (const query of ['', undefined, 'zzzzzz']) assert.deepStrictEqual((await searchUsers(query)).users, [])
     },
+    async 'pools can be turned on and off until there are results'() {
+        const names = Array.from({ length: 20 }, (_, i) => `G${i}`)
+        const t = await setUp('double-elim', names, { poolSize: 8 })
+        const pools = async () => new Set((await t.view()).matches.map((m) => m.pool)).size
+        assert.strictEqual((await t.view()).tournament.poolSize, 8)
+        await ok(t.org('generate-bracket'))
+        assert.strictEqual(await pools(), 5)
+        await ok(t.org('update', { poolSize: null }))
+        assert.strictEqual(await pools(), 1)
+        await ok(t.org('update', { poolSize: 16 }))
+        assert.strictEqual(await pools(), 3)
+        await ok(t.org('start'))
+        const { id, slot1 } = await t.ready()
+        await ok(t.org('report-match', { matchId: id, winnerUid: slot1.uid }))
+        await refused(t.org('update', { poolSize: 8 }), 400, /once results are in/)
+        await ok(t.org('update', { name: 'Renamed', poolSize: 16 }))
+        for (const poolSize of [7, '8', 0, {}]) await refused(t.org('update', { poolSize }), 400, /Unknown pool size/)
+    },
     async 'a player can have five unfinished tournaments at once'() {
         const create = (user) => post(user, 'create', { name: 'Cup', format: 'single-elim' })
         const made = await Promise.all(Array.from({ length: 8 }, () => create('kuma')))

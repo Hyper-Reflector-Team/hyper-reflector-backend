@@ -58,6 +58,48 @@ const tests = {
         assert.throws(() => engine.revertMatch(matches, 'w-r1-m1'), /already been played/)
         assert.throws(() => engine.revertMatch(matches, 'l-r1-m1'), /already been played/)
     },
+    'pools of every size play to the end, place everyone once and can be undone'() {
+        const rounds = (matches, type) => matches.filter((m) => m.pool == null && m.bracketType === type)
+        for (const [count, size] of [[9, 8], [17, 8], [33, 8], [64, 16], [100, 16], [129, 32], [256, 8], [256, 32]]) {
+            for (const format of ['single-elim', 'double-elim']) {
+                const start = engine.generateBracket(players(count), format, size).matches
+                const pools = engine.getPoolCount(count, format, size)
+                assert.strictEqual(new Set(start.map((m) => m.id)).size, start.length)
+                for (let pool = 0; pool < pools; pool++) {
+                    const members = new Set(start.filter((m) => m.pool === pool).flatMap(uidsIn))
+                    assert([Math.floor(count / pools), Math.ceil(count / pools)].includes(members.size), `${members.size} in a pool of ${size}`)
+                    assert([...members].some((uid) => Number(uid.slice(1)) <= pools), 'a pool without a top seed')
+                    assert.strictEqual(start.filter((m) => m.pool === pool && !start.find((n) => n.id === m.nextMatchId && n.pool === pool)).length, format === 'double-elim' ? 2 : 1)
+                }
+                const { matches, placements } = playOut(start, (before, matchId, result) => {
+                    if (count > 40) return
+                    assert.deepStrictEqual(engine.revertMatch(result.matches, matchId).matches, before)
+                })
+                assert.strictEqual(new Set(placements.map((p) => p.uid)).size, count)
+                assert.strictEqual(placements.length, count)
+                const played = matches.filter((m) => m.status === 'reported')
+                const losses = (uid) => played.filter((m) => m.loserUid === uid).length
+                for (const { uid } of placements.slice(1)) assert.strictEqual(losses(uid), format === 'double-elim' ? 2 : 1)
+                for (const m of played) assert.strictEqual(uidsIn(m).length, 2)
+                if (format === 'double-elim') {
+                    for (const m of rounds(start, 'winners').filter((m) => m.round === 1)) {
+                        for (const uid of uidsIn(find(matches, m.id))) assert(!played.some((p) => p.pool != null && p.loserUid === uid))
+                    }
+                    for (const id of ['l-r1-m1']) for (const uid of uidsIn(find(matches, id))) assert.strictEqual(played.filter((p) => p.pool != null && p.loserUid === uid).length, 1)
+                }
+                assert(placements.some((p) => /^Eliminated in pool [A-Z]+$/.test(p.note)))
+            }
+        }
+    },
+    'one bracket is used when everyone fits in a pool, and finals length leaves pools alone'() {
+        for (const [count, format, size] of [[8, 'single-elim', 8], [32, 'double-elim', 32], [12, 'round-robin', 8]]) {
+            assert.deepStrictEqual(engine.generateBracket(players(count), format, size), engine.generateBracket(players(count), format))
+        }
+        const { matches } = engine.generateBracket(players(32), 'double-elim', 8)
+        const long = matches.filter((m) => engine.getBestOf({ bestOf: 3, finalsBestOf: 5 }, matches, m) === 5)
+        assert.deepStrictEqual(long.map((m) => m.id).sort(), ['gf1', 'l-r4-m1', 'w-r2-m1'])
+        assert.deepStrictEqual([0, 25, 26, 31].map(engine.poolName), ['A', 'Z', 'AA', 'AF'])
+    },
     'the top seeds get the byes and can only meet late'() {
         for (const format of ['single-elim', 'double-elim']) {
             const { matches } = engine.generateBracket(players(6), format)
@@ -110,9 +152,9 @@ const tests = {
     },
     'anyone still in can be moved anywhere, and the bracket still works out'() {
         for (const format of ['single-elim', 'double-elim']) {
-            for (let count = 3; count <= 17; count++) {
+            for (let count = 3; count <= 20; count++) {
                 for (let run = 0; run < 12; run++) {
-                    let { matches } = engine.generateBracket(players(count), format)
+                    let { matches } = engine.generateBracket(players(count), format, count > 14 ? 8 : null)
                     for (let step = 0; step < 40; step++) {
                         const before = structuredClone(matches)
                         const match = pick(matches)

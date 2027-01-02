@@ -20,9 +20,10 @@ function standardSeedOrder(n) {
     return seeds
 }
 
-function makeMatch(id, bracketType, round, matchIndex) {
+function makeMatch(id, bracketType, round, matchIndex, pool = null) {
     return {
-        id,
+        id: pool === null ? id : `p${pool + 1}-${id}`,
+        ...(pool !== null && { pool }),
         bracketType,
         round,
         matchIndex,
@@ -87,36 +88,42 @@ function linkLoserToNext(match, nextMatch, nextSlotNum) {
     match.nextLoserMatchSlot = nextSlotNum
 }
 
-function buildWinnersBracket(slots, matches) {
+/** Without first round players, which the caller puts in. */
+function buildWinnersBracket(size, matches, pool) {
     const rounds = []
-    for (let r = 1; slots.length / Math.pow(2, r) >= 1; r++) {
+    for (let r = 1; size / Math.pow(2, r) >= 1; r++) {
         const round = []
-        for (let m = 1; m <= slots.length / Math.pow(2, r); m++) round.push(makeMatch(`w-r${r}-m${m}`, 'winners', r, m))
+        for (let m = 1; m <= size / Math.pow(2, r); m++) round.push(makeMatch(`w-r${r}-m${m}`, 'winners', r, m, pool))
         matches.push(...round)
         if (r > 1) rounds[r - 2].forEach((match, i) => linkToNext(match, round[Math.floor(i / 2)], i % 2 === 0 ? 1 : 2))
         rounds.push(round)
     }
-    rounds[0].forEach((match, i) => {
-        match.slot1 = slots[i * 2]
-        match.slot2 = slots[i * 2 + 1]
-    })
     return rounds
 }
 
-function buildLosersBracket(winnersRounds, matches) {
+/** The losers of the first winners round play each other, unless there are pool survivors with a loss to play first. */
+function buildLosersBracket(
+    winnersRounds,
+    matches,
+    pool,
+    poolSurvivors,
+) {
     let round = 0
     const addRound = (size) => {
         round++
         const added = []
-        for (let m = 1; m <= size; m++) added.push(makeMatch(`l-r${round}-m${m}`, 'losers', round, m))
+        for (let m = 1; m <= size; m++) added.push(makeMatch(`l-r${round}-m${m}`, 'losers', round, m, pool))
         matches.push(...added)
         return added
     }
 
-    let survivors = addRound(winnersRounds[0].length / 2)
-    winnersRounds[0].forEach((match, i) => linkLoserToNext(match, survivors[Math.floor(i / 2)], i % 2 === 0 ? 1 : 2))
+    let survivors = poolSurvivors ?? addRound(winnersRounds[0].length / 2)
+    if (!poolSurvivors) {
+        winnersRounds[0].forEach((match, i) => linkLoserToNext(match, survivors[Math.floor(i / 2)], i % 2 === 0 ? 1 : 2))
+    }
 
-    for (let w = 1; w < winnersRounds.length; w++) {
+    const firstDrop = poolSurvivors ? 0 : 1
+    for (let w = firstDrop; w < winnersRounds.length; w++) {
         const drops = winnersRounds[w]
         if (survivors.length > drops.length) {
             const halved = addRound(drops.length)
@@ -126,7 +133,8 @@ function buildLosersBracket(winnersRounds, matches) {
         const next = addRound(drops.length)
         survivors.forEach((match, i) => linkToNext(match, next[i], 1))
         // Every other round drops in reverse, so players do not meet whoever just beat them.
-        drops.forEach((match, i) => linkLoserToNext(match, next[w % 2 === 1 ? drops.length - 1 - i : i], 2))
+        const isReversed = (w - firstDrop) % 2 === 0
+        drops.forEach((match, i) => linkLoserToNext(match, next[isReversed ? drops.length - 1 - i : i], 2))
         survivors = next
     }
     return survivors[0]
@@ -151,8 +159,25 @@ function buildRoundRobin(participants) {
     return matches
 }
 
-/** Participants are given best seed first. */
-function generateBracket(participants, format) {
+const POOL_SIZES = [8, 16, 32]
+
+/** 0 when everyone fits in one pool, so there is just the one bracket. */
+function getPoolCount(players, format, poolSize) {
+    return !poolSize || format === 'round-robin' || players <= poolSize ? 0 : nextPowerOfTwo(players) / poolSize
+}
+
+const hasPools = (matches) => matches.some((m) => m.pool != null)
+
+/** Whether players start here, instead of coming from an earlier match. */
+const isFirstMatch = (matches, match) =>
+    match.bracketType === 'winners' && match.round === 1 && (match.pool != null || !hasPools(matches))
+
+/** A, B, … Z, AA, AB, … */
+const poolName = (pool) =>
+    (pool >= 26 ? poolName(Math.floor(pool / 26) - 1) : '') + String.fromCharCode(65 + (pool % 26))
+
+/** Participants are given best seed first. With a pool size, a large field is split into pools that lead to a final bracket. */
+function generateBracket(participants, format, poolSize = null) {
     if (!MAX_PLAYERS[format]) throw new Error(`Unknown format: ${format}`)
     if (participants.length < MIN_PLAYERS[format]) throw new Error(`This format needs at least ${MIN_PLAYERS[format]} players`)
     if (participants.length > MAX_PLAYERS[format]) throw new Error(`This format allows up to ${MAX_PLAYERS[format]} players`)
@@ -161,17 +186,33 @@ function generateBracket(participants, format) {
 
     const matches = []
     const slots = standardSeedOrder(nextPowerOfTwo(participants.length)).map((seed) => makeSlot(participants[seed - 1]))
-    const winnersRounds = buildWinnersBracket(slots, matches)
+    const poolCount = getPoolCount(participants.length, format, poolSize)
+    const isDouble = format === 'double-elim'
+    const build = (size, pool, poolSurvivors = null) => {
+        const winners = buildWinnersBracket(size, matches, pool)
+        return { winners, losersFinal: isDouble ? buildLosersBracket(winners, matches, pool, poolSurvivors) : null }
+    }
 
-    if (format === 'double-elim') {
-        const losersFinal = buildLosersBracket(winnersRounds, matches)
+    const pools = Array.from({ length: poolCount }, (_, pool) => build(slots.length / poolCount, pool))
+    const { winners, losersFinal } = poolCount
+        ? build(poolCount, null, isDouble ? pools.map((pool) => pool.losersFinal) : null)
+        : build(slots.length, null)
+    pools.forEach((pool, i) => {
+        linkToNext(pool.winners[pool.winners.length - 1][0], winners[0][Math.floor(i / 2)], i % 2 === 0 ? 1 : 2)
+    })
+    if (losersFinal) {
         const grandFinal = makeMatch('gf1', 'grand-finals', 1, 1)
         matches.push(grandFinal)
-        linkToNext(winnersRounds[winnersRounds.length - 1][0], grandFinal, 1)
+        linkToNext(winners[winners.length - 1][0], grandFinal, 1)
         linkToNext(losersFinal, grandFinal, 2)
     }
 
-    for (const match of winnersRounds[0]) settleMatch(matches, match)
+    const firstMatches = poolCount ? pools.flatMap((pool) => pool.winners[0]) : winners[0]
+    firstMatches.forEach((match, i) => {
+        match.slot1 = slots[i * 2]
+        match.slot2 = slots[i * 2 + 1]
+    })
+    for (const match of firstMatches) settleMatch(matches, match)
     return { matches }
 }
 
@@ -218,7 +259,9 @@ function getStandings(matches) {
     return table
 }
 
-function eliminationLabel(match) {
+function eliminationLabel(matches, match) {
+    if (match.pool != null) return `Eliminated in pool ${poolName(match.pool)}`
+    if (hasPools(matches)) return 'Eliminated in the finals'
     if (match.bracketType === 'winners') return `Eliminated in winners round ${match.round}`
     if (match.bracketType === 'losers') return `Eliminated in losers round ${match.round}`
     return 'Eliminated'
@@ -238,10 +281,11 @@ function getPlacements(matches) {
     const placements = [{ uid: final.winnerUid, placement: 1 }]
     if (final.loserUid) placements.push({ uid: final.loserUid, placement: 2 })
 
-    const lastLoss = new Map()
-    for (const match of matches) if (match.loserUid) lastLoss.set(match.loserUid, match)
-    for (const [uid, match] of lastLoss) {
-        if (!placements.some((p) => p.uid === uid)) placements.push({ uid, placement: null, note: eliminationLabel(match) })
+    for (const match of matches) {
+        // Losing a match that leads to the losers bracket does not put anyone out.
+        if (!match.loserUid || match.nextLoserMatchId) continue
+        const uid = match.loserUid
+        if (!placements.some((p) => p.uid === uid)) placements.push({ uid, placement: null, note: eliminationLabel(matches, match) })
     }
     // Players who were replaced never lost, but still took part.
     for (const slot of matches.flatMap((m) => [m.slot1, m.slot2])) {
@@ -257,8 +301,8 @@ const BEST_OF = [1, 3, 5, 7]
 /** How many games the match can take. Finals can be longer than the rest. */
 function getBestOf(tournament, matches, match) {
     const usual = tournament.bestOf ?? 1
-    if (!tournament.finalsBestOf || match.bracketType === 'round-robin') return usual
-    const isLastRound = !matches.some((m) => m.bracketType === match.bracketType && m.round > match.round)
+    if (!tournament.finalsBestOf || match.bracketType === 'round-robin' || match.pool != null) return usual
+    const isLastRound = !matches.some((m) => m.pool == null && m.bracketType === match.bracketType && m.round > match.round)
     return isLastRound || match.bracketType === 'grand-finals' ? tournament.finalsBestOf : usual
 }
 
@@ -364,7 +408,7 @@ function assignSlot(
     const target = findMatch(matches, matchId)
     const field = slotKey(slotNum)
     const current = target[field]
-    const firstRound = matches.filter((m) => m.bracketType === 'winners' && m.round === 1)
+    const firstRound = matches.filter((m) => isFirstMatch(matches, m))
     const isFirstRound = firstRound.includes(target)
     if (target.bracketType === 'round-robin') throw new Error('Players cannot be moved in a round robin')
     if (isPlayed(target)) throw new Error('This match has already been played')
@@ -445,6 +489,10 @@ module.exports = {
     checkScore,
     getBestOf,
     MAX_PLAYERS,
+    POOL_SIZES,
+    getPoolCount,
+    isFirstMatch,
+    poolName,
     generateBracket,
     getStandings,
     advanceMatch,
