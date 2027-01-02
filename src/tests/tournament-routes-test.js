@@ -107,7 +107,7 @@ const tests = {
         const before = JSON.stringify([...db.docs])
         const actions = {
             update: { name: 'Mine' }, 'add-player': { name: 'X' }, 'add-mock-players': { count: 2 }, 'remove-player': { uid: await t.uid('A') },
-            'set-seeds': { uids: [] }, 'generate-bracket': {}, start: {}, pause: {}, resume: {}, cancel: {},
+            'set-seeds': { uids: [] }, 'generate-bracket': {}, start: {}, pause: {}, resume: {}, cancel: {}, delete: {},
             'assign-slot': { matchId: 'w-r1-m1', slotNum: 1 },
             'report-match': { matchId: 'w-r1-m1', winnerUid: 'a' }, 'revert-match': { matchId: 'w-r1-m1' },
         }
@@ -325,6 +325,36 @@ const tests = {
         assert.strictEqual((await searchUsers('ku', 1)).users.length, 1)
         for (const query of ['', undefined, 'zzzzzz']) assert.deepStrictEqual((await searchUsers(query)).users, [])
     },
+    async 'a player can have five unfinished tournaments at once'() {
+        const create = (user) => post(user, 'create', { name: 'Cup', format: 'single-elim' })
+        const made = await Promise.all(Array.from({ length: 8 }, () => create('kuma')))
+        assert.strictEqual(made.filter((r) => r.status === 200).length, 5)
+        await refused(create('kuma'), 400, /up to 5 tournaments at once/)
+        await ok(create('kuro'))
+        await ok(post('kuma', 'cancel', { tournamentId: made.find((r) => r.status === 200).tournament.id }))
+        await ok(create('kuma'))
+        await refused(create('kuma'), 400, /up to 5 tournaments at once/)
+    },
+    async 'deleting removes everything but the placements of players'() {
+        const t = await setUp('single-elim', ['A'])
+        const other = await setUp('single-elim', ['B', 'C'])
+        await ok(t.as('kuro', 'register'))
+        await ok(t.org('start'))
+        const { id, slot1 } = await t.ready()
+        await ok(t.org('report-match', { matchId: id, winnerUid: slot1.uid }))
+        assert(history('kuro', t.id))
+        await t.view()
+        await ok(get('/tournaments'))
+        notices.length = 0
+        await ok(t.org('delete'))
+        await refused(get(`/tournaments/${t.id}`), 404, /not found/)
+        assert(!(await ok(get('/tournaments'))).tournaments.some((x) => x.id === t.id))
+        assert.deepStrictEqual([...db.docs.keys()].filter((path) => path.startsWith(`tournaments/${t.id}`)), [])
+        assert(history('kuro', t.id))
+        assert.strictEqual(notices.length, 1)
+        assert.strictEqual((await other.view()).registrations.length, 2)
+        await refused(t.org('delete'), 404, /not found/)
+    },
     async 'searching finds near misses'() {
         const search = async (query) => (await ok(post('org', 'search-players', { query }))).players.map((p) => p.userName)
         assert.strictEqual((await search('kuor'))[0], 'Kuro')
@@ -357,6 +387,8 @@ const server = app.listen(0, async () => {
     base = `http://127.0.0.1:${server.address().port}`
     let failures = 0
     for (const [name, run] of Object.entries(tests)) {
+        // Tournaments of earlier tests do not count towards the limit.
+        for (const [path, doc] of db.docs) if (/^tournaments\/[^/]+$/.test(path)) doc.status = 'completed'
         try {
             await run()
             console.log(`PASS  ${name}`)

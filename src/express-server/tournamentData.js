@@ -20,6 +20,7 @@ const MAX_GUEST_NAME_LENGTH = 32
 const MAX_SHORT_TEXT_LENGTH = 64
 const MAX_MOCK_PLAYERS = 64
 const MAX_STREAMS = 4
+const MAX_ACTIVE_TOURNAMENTS = 5
 const DEFAULT_ELO = 1200
 
 const viewCache = createCache()
@@ -309,7 +310,16 @@ async function createTournament(input, organizerUid) {
         completedAt: null,
         cancelledAt: null,
     }
-    await ref.set(tournament)
+    // One transaction, so that several requests at once cannot get past the limit.
+    await db.runTransaction(async (tx) => {
+        const active = await tx.get(
+            tournamentsRef.where('organizerUid', '==', organizerUid).where('status', 'in', NOT_FINISHED).limit(MAX_ACTIVE_TOURNAMENTS)
+        )
+        if (active.docs.length >= MAX_ACTIVE_TOURNAMENTS) {
+            refuse(`You can have up to ${MAX_ACTIVE_TOURNAMENTS} tournaments at once. Finish, cancel or delete one first.`)
+        }
+        tx.set(ref, tournament)
+    })
     listCache.clear()
     return { tournament: { ...toPublicTournament(ref.id, tournament), createdAt: Date.now() } }
 }
@@ -429,6 +439,21 @@ const resumeTournament = (tournamentId, organizerUid) =>
 const cancelTournament = (tournamentId, organizerUid) =>
     setStatus(tournamentId, organizerUid, NOT_FINISHED, { status: 'cancelled', cancelledAt: FieldValue.serverTimestamp() })
 
+/** Placements of a finished tournament stay on the profiles of its players. */
+async function deleteTournament(tournamentId, organizerUid) {
+    const ref = tournamentRef(tournamentId)
+    await db.runTransaction(async (tx) => {
+        const doc = await tx.get(ref)
+        if (!doc.exists) refuse('Tournament not found', 404)
+        if (doc.data().organizerUid !== organizerUid) refuse('Only the organizer can do that', 403)
+        const parts = [await tx.get(ref.collection('registrations')), await tx.get(ref.collection('matches'))]
+        for (const { docs } of parts) for (const part of docs) tx.delete(part.ref)
+        tx.delete(ref)
+    })
+    announceChange(tournamentId)
+    return { ok: true }
+}
+
 const assignSlot = (tournamentId, { matchId, slotNum, uid }, organizerUid) =>
     changeAsOrganizer(tournamentId, organizerUid, (state) => {
         requireStatus(state, NOT_FINISHED)
@@ -486,6 +511,7 @@ module.exports = {
     pauseTournament,
     resumeTournament,
     cancelTournament,
+    deleteTournament,
     assignSlot,
     reportMatch,
     revertMatch,
