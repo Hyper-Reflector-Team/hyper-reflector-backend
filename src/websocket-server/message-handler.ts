@@ -27,6 +27,7 @@ import { populateGeoForUser } from './services/ping';
 import { updateConnection } from './services/connection';
 import { handleRelayPingMessage, measuredPing } from './services/relay-pings';
 import { beginAddressSwap, createMatchLogins, endAddressSwap, RelayLogins, renewMatchLogin, setMatchAddress } from './services/match-relay';
+import { sendRankCounts } from './services/rank-counts';
 import { sendRelayProblem } from './services/relay-status';
 import { estimatePing } from './services/ping-estimate';
 import { verifyLogin } from './services/auth';
@@ -492,6 +493,7 @@ async function handleJoin(ctx: MessageContext, message: Extract<SignalMessage, {
     connectedUsers.set(uid, connectedUser);
     sendRights(connectedUser);
     sendRelayProblem(ctx.ws);
+    sendRankCounts(ctx.ws);
     if (!profile) retryProfile(uid);
 
     if (!isAllowed) {
@@ -1370,6 +1372,7 @@ function tryRankMatch(_wss: WebSocketServer) {
     connectedUsers.set(bestB, { ...userB, isRankQueued: false } as ConnectedUser);
 
     const ping = rankedPing(userA, userB);
+    const pingSource = measuredPing(bestA, bestB) === null ? 'estimated' : 'measured';
 
     const matchId = randomUUID();
 
@@ -1379,6 +1382,7 @@ function tryRankMatch(_wss: WebSocketServer) {
         countryCode: userA.countryCode ?? '',
         accountElo: typeof userA.accountElo === 'number' ? userA.accountElo : 1200,
         ping,
+        pingSource,
         connectionQuality: userA.connectionQuality,
     };
     const playerInfoB = {
@@ -1387,6 +1391,7 @@ function tryRankMatch(_wss: WebSocketServer) {
         countryCode: userB.countryCode ?? '',
         accountElo: typeof userB.accountElo === 'number' ? userB.accountElo : 1200,
         ping,
+        pingSource,
         connectionQuality: userB.connectionQuality,
     };
 

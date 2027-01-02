@@ -9,6 +9,7 @@ import {
 import { admitConnection, admitMessage, closeRateLimited } from './services/ip-limits';
 import { extractClientIp } from './services/ping';
 import { addressKey } from './services/rate-limit';
+import { watchRankCounts } from './services/rank-counts';
 import { watchRelay } from './services/relay-status';
 import { refreshProfile } from './services/profile';
 import { onStreamChange } from './services/streams';
@@ -155,6 +156,7 @@ wss.on('connection', (ws, req) => {
 
 watchRights(wss);
 watchRelay();
+watchRankCounts(wss);
 
 const STREAM_CHANGE_DELAY_MS = 500;
 let streamChange: NodeJS.Timeout | undefined;
