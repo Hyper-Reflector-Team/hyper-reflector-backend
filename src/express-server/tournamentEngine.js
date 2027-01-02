@@ -380,6 +380,11 @@ function undoForfeits(matches) {
     return matches
 }
 
+function renamePlayer(matches, uid, userName) {
+    const rename = (slot) => (slot && slot.uid === uid ? { ...slot, userName } : slot)
+    return matches.map((m) => ({ ...m, slot1: rename(m.slot1), slot2: rename(m.slot2) }))
+}
+
 /** `out` are the players who were disqualified before. */
 function disqualifyPlayer(existingMatches, uid, out) {
     if (out.includes(uid) || !isStillIn(existingMatches, uid)) throw new Error('This player is already out')
@@ -580,6 +585,7 @@ module.exports = {
     advanceMatch,
     assignSlot,
     revertMatch,
+    renamePlayer,
     disqualifyPlayer,
     bringBackPlayer,
 }

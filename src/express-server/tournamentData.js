@@ -372,10 +372,29 @@ const withdraw = (tournamentId, uid) =>
         return { registrations: registrations.filter((r) => r.uid !== uid) }
     })
 
+function cleanPlayerName(name) {
+    const cleaned = cleanText(name, MAX_GUEST_NAME_LENGTH, 'A player name').replace(/\p{C}/gu, '').trim()
+    if (!cleaned) refuse('Enter a player name')
+    return cleaned
+}
+
+/** Only in this tournament. Their account keeps its name. */
+const renamePlayer = (tournamentId, { uid, userName }, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, ({ registrations, matches }) => {
+        if (!registrations.some((r) => r.uid === uid)) refuse('Player not found', 404)
+        const name = cleanPlayerName(userName)
+        if (registrations.some((r) => r.uid !== uid && r.userName.toLowerCase() === name.toLowerCase())) {
+            refuse(`${name} is already in this tournament`)
+        }
+        return {
+            registrations: registrations.map((r) => (r.uid === uid ? { ...r, userName: name } : r)),
+            matches: engine.renamePlayer(matches, uid, name),
+        }
+    })
+
 /** Adds an account when given a uid, or someone without one when given a name. */
 async function addPlayer(tournamentId, { uid, name }, organizerUid) {
-    const guestName = uid ? null : cleanText(name, MAX_GUEST_NAME_LENGTH, 'A player name').replace(/\p{C}/gu, '')
-    if (!uid && !guestName) refuse('Enter a player name')
+    const guestName = uid ? null : cleanPlayerName(name)
     const player = uid ? await findAccount(uid) : { uid: `guest-${randomUUID()}`, userName: guestName, isGuest: true }
 
     return changeAsOrganizer(tournamentId, organizerUid, (state) => {
@@ -539,6 +558,7 @@ module.exports = {
     withdraw,
     addPlayer,
     addMockPlayers,
+    renamePlayer,
     removePlayer,
     setSeeds,
     generateBracket,

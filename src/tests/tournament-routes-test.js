@@ -110,7 +110,7 @@ const tests = {
             'set-seeds': { uids: [] }, 'generate-bracket': {}, start: {}, pause: {}, resume: {}, cancel: {}, delete: {},
             'assign-slot': { matchId: 'w-r1-m1', slotNum: 1 },
             'report-match': { matchId: 'w-r1-m1', winnerUid: 'a' }, 'revert-match': { matchId: 'w-r1-m1' },
-            disqualify: { uid: await t.uid('A') }, 'bring-back': { uid: await t.uid('A') },
+            'rename-player': { uid: await t.uid('A'), userName: 'X' }, disqualify: { uid: await t.uid('A') }, 'bring-back': { uid: await t.uid('A') },
         }
         for (const [path, body] of Object.entries(actions)) {
             await refused(t.as('kuro', path, body), 403, /Only the organizer/)
@@ -288,6 +288,26 @@ const tests = {
         for (const length of [0, 2, 9, '3', null]) await refused(t.org('update', { bestOf: length }), 400, /Unknown match length/)
         await refused(t.org('update', { finalsBestOf: 4 }), 400, /Unknown match length/)
         await ok(t.org('update', { finalsBestOf: null }))
+    },
+    async 'a player can be renamed in the tournament only, at any time'() {
+        const t = await setUp('single-elim', ['A'])
+        await ok(t.org('add-player', { uid: 'kuro' }))
+        const rename = (userName, uid = 'kuro') => t.org('rename-player', { uid, userName })
+        await ok(rename('  Kuro 2\u200b '))
+        assert.deepStrictEqual(await t.names(), ['A', 'Kuro 2'])
+        for (const name of ['', '  ', null, '\u200b']) await refused(rename(name), 400, /Enter a player name/)
+        await refused(rename('x'.repeat(33)), 400, /up to 32/)
+        await refused(rename({ a: 1 }), 400, /up to 32/)
+        await refused(rename('a'), 400, /already in this tournament/)
+        await refused(rename('B', 'nobody'), 404, /not found/)
+        await ok(t.org('start'))
+        await ok(rename('K'))
+        const { matches } = await t.view()
+        assert.deepStrictEqual([matches[0].slot1.userName, matches[0].slot2.userName], ['A', 'K'])
+        await ok(t.org('report-match', { matchId: matches[0].id, winnerUid: 'kuro' }))
+        await ok(rename('Kay'))
+        assert.strictEqual((await t.view()).matches[0].slot2.userName, 'Kay')
+        assert.strictEqual(db.read('users/kuro@mail.test').userName, 'Kuro')
     },
     async 'players can be disqualified and brought back, which can end and reopen the tournament'() {
         const t = await setUp('single-elim', ['A'])
