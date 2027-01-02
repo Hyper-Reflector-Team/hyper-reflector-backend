@@ -59,7 +59,11 @@ function createFirestore() {
         const refine = (change) => query(path, { filters, order, direction, after, count, ...change })
         const inCollection = () => [...docs.keys()].filter((id) => id.startsWith(`${path}/`) && !id.slice(path.length + 1).includes('/'))
         const matches = (data) =>
-            filters.every(([key, operator, value]) => (operator === 'in' ? value.includes(data[key]) : data[key] === value))
+            filters.every(([key, operator, value]) => {
+                if (operator === 'in') return value.includes(data[key])
+                if (operator === 'array-contains') return Array.isArray(data[key]) && data[key].includes(value)
+                return data[key] === value
+            })
         const compare = (a, b) => {
             if (a === b) return 0
             const [left, right] = [docs.get(a)[order], docs.get(b)[order]]

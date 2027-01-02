@@ -85,7 +85,7 @@ const tests = {
         await ok(t.org('generate-bracket')).catch(() => {})
         const view = await t.view()
         assert.deepStrictEqual(Object.keys(view.registrations[0]).sort(), [
-            'accountElo', 'countryCode', 'isDisqualified', 'isGuest', 'isMock', 'registeredAt', 'seed', 'uid', 'userName',
+            'accountElo', 'countryCode', 'isCheckedIn', 'isDisqualified', 'isGuest', 'isMock', 'registeredAt', 'seed', 'uid', 'userName',
         ])
         const list = await ok(get('/tournaments?limit=5'))
         assert.strictEqual(list.tournaments.find((x) => x.id === t.id).registrationCount, 1)
@@ -112,7 +112,8 @@ const tests = {
             'assign-slot': { matchId: 'w-r1-m1', slotNum: 1 },
             'report-match': { matchId: 'w-r1-m1', winnerUid: 'a' }, 'revert-match': { matchId: 'w-r1-m1' },
             'rename-player': { uid: await t.uid('A'), userName: 'X' }, 'link-player': { uid: await t.uid('A'), accountUid: 'kuma' },
-            'unlink-player': { uid: await t.uid('A'), userName: 'X', newUid: `guest-${randomUUID()}` }, disqualify: { uid: await t.uid('A') }, 'bring-back': { uid: await t.uid('A') },
+            'set-check-in': { open: true }, 'check-in': { uid: await t.uid('A'), isCheckedIn: true }, 'remove-absent': {}, 'add-co-organizer': { uid: 'kuma' },
+            'remove-co-organizer': { uid: 'kuma' }, 'unlink-player': { uid: await t.uid('A'), userName: 'X', newUid: `guest-${randomUUID()}` }, disqualify: { uid: await t.uid('A') }, 'bring-back': { uid: await t.uid('A') },
         }
         for (const [path, body] of Object.entries(actions)) {
             await refused(t.as('kuro', path, body), 403, /Only the organizer/)
@@ -120,6 +121,83 @@ const tests = {
         }
         for (const path of ['create', 'register', 'withdraw', 'search-players']) await refused(t.as('', path), 403, /unauthorized/)
         assert.strictEqual(JSON.stringify([...db.docs]), before)
+    },
+    async 'players check in, and the rest can be removed'() {
+        const t = await setUp('single-elim', ['A', 'B'])
+        for (const uid of ['kuro', 'kuma']) await ok(t.as(uid, 'register'))
+        const tick = (user, uid, isCheckedIn = true) => t.as(user, 'check-in', { uid, isCheckedIn })
+        const present = async () => (await t.view()).registrations.filter((r) => r.isCheckedIn).map((r) => r.userName)
+        await refused(tick('kuro', 'kuro'), 400, /not open/)
+        await refused(t.org('remove-absent'), 400, /not open/)
+        await refused(t.org('set-check-in', { open: 'yes' }), 400, /true or false/)
+        await ok(t.org('set-check-in', { open: true }))
+        await refused(t.org('remove-absent'), 400, /Nobody has checked in/)
+        await ok(tick('kuro', 'kuro'))
+        await refused(tick('kuro', 'kuma'), 403, /Only the organizer/)
+        await refused(tick('p5', 'p5'), 404, /Player not found/)
+        await refused(tick('kuro', 'kuro', 1), 400, /true or false/)
+        await ok(tick('org', await t.uid('A')))
+        await ok(t.as('dash', 'register'))
+        assert.deepStrictEqual(await present(), ['A', 'Kuro', 'the_real-Ken'])
+        await ok(t.org('add-mock-players', { count: 1 }))
+        await ok(t.org('generate-bracket'))
+        await ok(t.org('link-player', { uid: await t.uid('A'), accountUid: 'umehara' }))
+        await ok(tick('kuro', 'kuro', false))
+        await ok(t.org('remove-absent'))
+        assert.deepStrictEqual(await t.names(), ['Daigo Umehara', 'the_real-Ken', 'Mock Player 6'])
+        assert(!/Kuro|Kuma|"B"/.test(JSON.stringify((await t.view()).matches)))
+        await ok(t.org('start'))
+        assert.strictEqual((await t.view()).tournament.isCheckInOpen, false)
+        await refused(tick('umehara', 'umehara'), 400, /in progress/)
+    },
+    async 'co-organizers can run it, but not end it or choose others'() {
+        const t = await setUp('single-elim', ['A', 'B'])
+        const add = (uid, user = 'org') => t.as(user, 'add-co-organizer', { uid })
+        await refused(add('org'), 400, /already runs/)
+        await refused(add('nobody'), 404, /not found/)
+        await ok(add('kuro'))
+        await refused(add('kuro'), 400, /already runs/)
+        assert.deepStrictEqual((await t.view()).tournament.coOrganizers, [{ uid: 'kuro', userName: 'Kuro' }])
+        await ok(t.as('kuro', 'update', { name: 'Ours' }))
+        await ok(t.as('kuro', 'start'))
+        const match = await t.ready()
+        for (const path of ['cancel', 'delete']) await refused(t.as('kuro', path), 403, /Only the organizer/)
+        await refused(add('kuma', 'kuro'), 403, /Only the organizer/)
+        await ok(add('kuma'))
+        await refused(t.as('kuro', 'remove-co-organizer', { uid: 'kuma' }), 403, /Only the organizer/)
+        await ok(t.as('kuma', 'remove-co-organizer', { uid: 'kuma' }))
+        await ok(t.as('kuro', 'report-match', { matchId: match.id, winnerUid: match.slot1.uid }))
+        await ok(t.org('remove-co-organizer', { uid: 'kuro' }))
+        await refused(t.as('kuro', 'revert-match', { matchId: match.id }), 403, /Only the organizer/)
+        for (const uid of ['kuro', 'kuma', 'umehara', 'dash', 'p5']) await ok(add(uid))
+        await refused(add('p6'), 400, /up to 5/)
+    },
+    async 'unlisted tournaments are only found with the link'() {
+        await refused(post('org', 'create', { name: 'Cup', format: 'single-elim', unlisted: 'yes' }), 400, /true or false/)
+        const ids = async (path = '/tournaments') => (await ok(get(path))).tournaments.map((x) => x.id)
+        const own = async (user) => (await ok(post(user, 'own-unlisted'))).tournaments
+        const older = await setUp('single-elim')
+        const hidden = []
+        for (let i = 0; i < 3; i++) hidden.push(await setUp('single-elim', ['A'], { unlisted: true }))
+        for (const t of hidden) assert.strictEqual((await t.view()).tournament.unlisted, true)
+        assert.deepStrictEqual(await ids('/tournaments?limit=1'), [older.id])
+        const seen = []
+        for (let cursor = ''; cursor !== null; ) {
+            const page = await ok(get(`/tournaments?limit=2&cursor=${cursor}`))
+            seen.push(...page.tournaments.map((x) => x.id))
+            assert(!hidden.some((t) => t.id === page.nextCursor))
+            cursor = page.nextCursor
+        }
+        assert(seen.includes(older.id) && !hidden.some((t) => seen.includes(t.id)))
+        assert.strictEqual(new Set(seen).size, seen.length)
+        assert.deepStrictEqual((await own('org')).map((x) => [x.id, x.registrationCount]), [...hidden].reverse().map((t) => [t.id, 1]))
+        assert.deepStrictEqual(await own('kuro'), [])
+        await ok(hidden[0].org('add-co-organizer', { uid: 'kuro' }))
+        assert.deepStrictEqual((await own('kuro')).map((x) => x.id), [hidden[0].id])
+        await refused(post('', 'own-unlisted'), 403, /unauthorized/)
+        await ok(hidden[0].org('update', { unlisted: false }))
+        assert((await ids('/tournaments?limit=5')).includes(hidden[0].id))
+        for (const t of [older, ...hidden]) await ok(t.org('delete'))
     },
     async 'manual seeds decide the bracket, also after it was made'() {
         const t = await setUp('single-elim', ['A', 'B', 'C', 'D', 'E'])

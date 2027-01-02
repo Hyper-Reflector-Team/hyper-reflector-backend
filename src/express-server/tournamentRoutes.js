@@ -35,6 +35,12 @@ function registerTournamentRoutes(app) {
     const userRoutes = {
         create: (body, uid) => data.createTournament(body, uid),
         update: (body, uid) => data.updateTournament(body.tournamentId, body, uid),
+        'own-unlisted': (body, uid) => data.listOwnUnlisted(uid),
+        'set-check-in': (body, uid) => data.setCheckIn(body.tournamentId, body.open, uid),
+        'check-in': (body, uid) => data.checkIn(body.tournamentId, body, uid),
+        'remove-absent': (body, uid) => data.removeAbsent(body.tournamentId, uid),
+        'add-co-organizer': (body, uid) => data.addCoOrganizer(body.tournamentId, body.uid, uid),
+        'remove-co-organizer': (body, uid) => data.removeCoOrganizer(body.tournamentId, body.uid, uid),
         register: (body, uid) => data.register(body.tournamentId, uid),
         withdraw: (body, uid) => data.withdraw(body.tournamentId, uid),
         'search-players': async (body) => ({ players: await searchPlayers(body.query) }),

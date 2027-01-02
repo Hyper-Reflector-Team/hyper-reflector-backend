@@ -22,6 +22,7 @@ const MAX_SHORT_TEXT_LENGTH = 64
 const MAX_MOCK_PLAYERS = 64
 const MAX_STREAMS = 4
 const MAX_ACTIVE_TOURNAMENTS = 5
+const MAX_CO_ORGANIZERS = 5
 const DEFAULT_ELO = 1200
 
 const viewCache = createCache()
@@ -48,6 +49,9 @@ const toPublicTournament = (id, data) => ({
     gameName: data.gameName,
     format: data.format,
     organizerUid: data.organizerUid,
+    coOrganizers: data.coOrganizers ?? [],
+    unlisted: data.unlisted === true,
+    isCheckInOpen: data.isCheckInOpen === true,
     maxParticipants: data.maxParticipants,
     bestOf: data.bestOf ?? 1,
     finalsBestOf: data.finalsBestOf ?? null,
@@ -68,6 +72,7 @@ const toPublicRegistration = (data) => ({
     isMock: data.isMock === true,
     isGuest: data.isGuest === true,
     isDisqualified: data.isDisqualified === true,
+    isCheckedIn: data.isCheckedIn === true,
     registeredAt: toMillis(data.registeredAt),
 })
 
@@ -104,21 +109,39 @@ function listTournaments(limit, cursorId) {
     const pageSize = Math.min(Math.max(Math.floor(Number(limit)) || 25, 1), 50)
     const cursorRef = cursorId ? tournamentRef(cursorId) : null
     return listCache.get(`${pageSize}/${cursorId || ''}`, async () => {
-        let query = tournamentsRef.orderBy('createdAt', 'desc').limit(pageSize)
-        if (cursorRef) {
-            const cursorDoc = await cursorRef.get()
-            if (!cursorDoc.exists) refuse('Unknown page')
-            query = query.startAfter(cursorDoc)
+        let last = cursorRef && (await cursorRef.get())
+        if (last && !last.exists) refuse('Unknown page')
+        const listed = []
+        // Unlisted ones are left out here, so a page can take more than one read to fill.
+        for (let hasMore = true; hasMore && listed.length < pageSize; ) {
+            const query = tournamentsRef.orderBy('createdAt', 'desc').limit(pageSize)
+            const { docs } = await (last ? query.startAfter(last) : query).get()
+            listed.push(...docs.filter((doc) => doc.data().unlisted !== true))
+            last = docs[docs.length - 1]
+            hasMore = docs.length === pageSize
         }
-        const { docs } = await query.get()
-        const tournaments = await Promise.all(
-            docs.map(async (doc) => ({
-                ...toPublicTournament(doc.id, doc.data()),
-                registrationCount: (await tournamentsRef.doc(doc.id).collection('registrations').count().get()).data().count,
-            }))
-        )
-        return { tournaments, nextCursor: docs.length === pageSize ? docs[docs.length - 1].id : null }
+        const shown = listed.slice(0, pageSize)
+        return {
+            tournaments: await Promise.all(shown.map(withPlayerCount)),
+            nextCursor: shown.length === pageSize ? shown[shown.length - 1].id : null,
+        }
     })
+}
+
+const withPlayerCount = async (doc) => ({
+    ...toPublicTournament(doc.id, doc.data()),
+    registrationCount: (await tournamentsRef.doc(doc.id).collection('registrations').count().get()).data().count,
+})
+
+/** The unlisted tournaments someone runs, which they could not find again otherwise. Newest first. */
+async function listOwnUnlisted(uid) {
+    const found = await Promise.all([
+        tournamentsRef.where('organizerUid', '==', uid).get(),
+        tournamentsRef.where('coOrganizerUids', 'array-contains', uid).get(),
+    ])
+    const docs = found.flatMap(({ docs }) => docs).filter((doc) => doc.data().unlisted === true)
+    const tournaments = await Promise.all(docs.map(withPlayerCount))
+    return { tournaments: tournaments.sort((a, b) => b.createdAt - a.createdAt) }
 }
 
 // ── Changes ────────────────────────────────────────────────────────────────────
@@ -185,11 +208,17 @@ async function changeTournament(tournamentId, work) {
     return result
 }
 
-const changeAsOrganizer = (tournamentId, organizerUid, work) =>
+const isOwner = (tournament, uid) => tournament.organizerUid === uid
+const canManage = (tournament, uid) => isOwner(tournament, uid) || !!tournament.coOrganizerUids?.includes(uid)
+
+const changeIf = (isAllowed) => (tournamentId, uid, work) =>
     changeTournament(tournamentId, (state) => {
-        if (state.tournament.organizerUid !== organizerUid) refuse('Only the organizer can do that', 403)
+        if (!isAllowed(state.tournament, uid)) refuse('Only the organizer can do that', 403)
         return work(state)
     })
+/** Co-organizers can do these too. */
+const changeAsOrganizer = changeIf(canManage)
+const changeAsOwner = changeIf(isOwner)
 
 function requireStatus({ tournament }, allowed) {
     if (!allowed.includes(tournament.status)) {
@@ -273,6 +302,10 @@ function cleanDetails(input) {
         if (input.country !== null && (typeof input.country !== 'string' || !/^[A-Z]{2}$/.test(input.country))) refuse('Unknown country')
         details.country = input.country
     }
+    if (input.unlisted !== undefined) {
+        if (typeof input.unlisted !== 'boolean') refuse('unlisted must be true or false')
+        details.unlisted = input.unlisted
+    }
     if (input.gameName !== undefined) details.gameName = cleanText(input.gameName, MAX_SHORT_TEXT_LENGTH, 'The game') || null
     if (input.timezone !== undefined) details.timezone = cleanText(input.timezone, MAX_SHORT_TEXT_LENGTH, 'The timezone') || null
     if (input.startDate !== undefined) {
@@ -321,7 +354,7 @@ const requireFutureStart = (startDate) => {
 
 async function createTournament(input, organizerUid) {
     if (!Object.hasOwn(engine.MAX_PLAYERS, input.format)) refuse('Unknown format')
-    const details = cleanDetails({ name: '', description: '', country: null, gameName: '', maxParticipants: null, startDate: null, timezone: null, bestOf: 1, finalsBestOf: null, poolSize: null, streams: [], ...input })
+    const details = cleanDetails({ name: '', description: '', country: null, unlisted: false, gameName: '', maxParticipants: null, startDate: null, timezone: null, bestOf: 1, finalsBestOf: null, poolSize: null, streams: [], ...input })
     requireFutureStart(details.startDate)
 
     const ref = tournamentsRef.doc()
@@ -329,6 +362,9 @@ async function createTournament(input, organizerUid) {
         ...details,
         format: input.format,
         organizerUid,
+        coOrganizers: [],
+        coOrganizerUids: [],
+        isCheckInOpen: false,
         status: 'registration_open',
         createdAt: FieldValue.serverTimestamp(),
         startedAt: null,
@@ -377,7 +413,8 @@ async function register(tournamentId, uid) {
         requireStatus(state, ['registration_open'])
         if (registrations.some((r) => r.uid === uid)) refuse('Already registered')
         requireRoom(tournament, registrations)
-        return { registrations: [...registrations, makeRegistration(player)] }
+        // Whoever signs up during check-in is clearly there.
+        return { registrations: [...registrations, makeRegistration({ ...player, isCheckedIn: tournament.isCheckInOpen === true })] }
     })
 }
 
@@ -420,8 +457,8 @@ const replacePlayer = (tournamentId, uid, organizerUid, makePlayer) =>
         const others = registrations.filter((r) => r !== from)
         const player = makePlayer(others)
         if (others.some((r) => r.uid === player.uid)) refuse(`${player.userName} is already in this tournament`)
-        const { seed, registeredAt, isDisqualified = false } = from
-        const to = { ...makeRegistration(player), seed, registeredAt, isDisqualified }
+        const { seed, registeredAt, isDisqualified = false, isCheckedIn = false } = from
+        const to = { ...makeRegistration(player), seed, registeredAt, isDisqualified, isCheckedIn }
         return {
             registrations: registrations.map((r) => (r === from ? to : r)),
             matches: engine.replacePlayer(matches, uid, player),
@@ -476,6 +513,56 @@ const removePlayer = (tournamentId, uid, organizerUid) =>
         return withPlayers(state.tournament, state.registrations.filter((r) => r.uid !== uid))
     })
 
+const setCheckIn = (tournamentId, open, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_STARTED)
+        if (typeof open !== 'boolean') refuse('open must be true or false')
+        return { tournament: { isCheckInOpen: open } }
+    })
+
+/** Players do this themselves. Organizers can do it for anyone, such as players without an account. */
+const checkIn = (tournamentId, { uid, isCheckedIn }, ownUid) =>
+    changeTournament(tournamentId, (state) => {
+        const { tournament, registrations } = state
+        if (uid !== ownUid && !canManage(tournament, ownUid)) refuse('Only the organizer can do that', 403)
+        requireStatus(state, NOT_STARTED)
+        if (!tournament.isCheckInOpen) refuse('Check-in is not open')
+        if (typeof isCheckedIn !== 'boolean') refuse('isCheckedIn must be true or false')
+        if (!registrations.some((r) => r.uid === uid)) refuse('Player not found', 404)
+        return { registrations: registrations.map((r) => (r.uid === uid ? { ...r, isCheckedIn } : r)) }
+    })
+
+const isPresent = (registration) => registration.isCheckedIn === true || registration.isMock === true
+
+const removeAbsent = (tournamentId, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_STARTED)
+        if (!state.tournament.isCheckInOpen) refuse('Check-in is not open')
+        const present = state.registrations.filter(isPresent)
+        if (!present.length) refuse('Nobody has checked in yet')
+        return withPlayers(state.tournament, present)
+    })
+
+async function addCoOrganizer(tournamentId, uid, organizerUid) {
+    const { userName } = await findAccount(uid)
+    return changeAsOwner(tournamentId, organizerUid, ({ tournament }) => {
+        if (canManage(tournament, uid)) refuse(`${userName} already runs this tournament`)
+        const { coOrganizers = [] } = tournament
+        if (coOrganizers.length >= MAX_CO_ORGANIZERS) refuse(`There can be up to ${MAX_CO_ORGANIZERS} co-organizers`)
+        return withCoOrganizers([...coOrganizers, { uid, userName }])
+    })
+}
+
+/** Co-organizers can also take themselves off. */
+const removeCoOrganizer = (tournamentId, uid, ownUid) =>
+    changeTournament(tournamentId, ({ tournament }) => {
+        if (!isOwner(tournament, ownUid) && uid !== ownUid) refuse('Only the organizer can do that', 403)
+        return withCoOrganizers((tournament.coOrganizers ?? []).filter((c) => c.uid !== uid))
+    })
+
+/** The uids are kept by themselves too, because the database can only search those. */
+const withCoOrganizers = (coOrganizers) => ({ tournament: { coOrganizers, coOrganizerUids: coOrganizers.map((c) => c.uid) } })
+
 /** Best seed first. Players who joined since the organizer loaded the list go last. */
 const setSeeds = (tournamentId, uids, organizerUid) =>
     changeAsOrganizer(tournamentId, organizerUid, (state) => {
@@ -498,7 +585,7 @@ const startTournament = (tournamentId, organizerUid) =>
     changeAsOrganizer(tournamentId, organizerUid, (state) => {
         requireStatus(state, NOT_STARTED)
         return {
-            tournament: { status: 'in_progress', startedAt: FieldValue.serverTimestamp() },
+            tournament: { status: 'in_progress', isCheckInOpen: false, startedAt: FieldValue.serverTimestamp() },
             ...(state.tournament.status === 'registration_open' && {
                 matches: buildBracket(state.tournament, state.registrations),
             }),
@@ -516,7 +603,10 @@ const pauseTournament = (tournamentId, organizerUid) =>
 const resumeTournament = (tournamentId, organizerUid) =>
     setStatus(tournamentId, organizerUid, ['paused'], { status: 'in_progress' })
 const cancelTournament = (tournamentId, organizerUid) =>
-    setStatus(tournamentId, organizerUid, NOT_FINISHED, { status: 'cancelled', cancelledAt: FieldValue.serverTimestamp() })
+    changeAsOwner(tournamentId, organizerUid, (state) => {
+        requireStatus(state, NOT_FINISHED)
+        return { tournament: { status: 'cancelled', isCheckInOpen: false, cancelledAt: FieldValue.serverTimestamp() } }
+    })
 
 /** Placements of a finished tournament stay on the profiles of its players. */
 async function deleteTournament(tournamentId, organizerUid) {
@@ -524,7 +614,7 @@ async function deleteTournament(tournamentId, organizerUid) {
     await db.runTransaction(async (tx) => {
         const doc = await tx.get(ref)
         if (!doc.exists) refuse('Tournament not found', 404)
-        if (doc.data().organizerUid !== organizerUid) refuse('Only the organizer can do that', 403)
+        if (!isOwner(doc.data(), organizerUid)) refuse('Only the organizer can do that', 403)
         const parts = [await tx.get(ref.collection('registrations')), await tx.get(ref.collection('matches'))]
         for (const { docs } of parts) for (const part of docs) tx.delete(part.ref)
         tx.delete(ref)
@@ -601,6 +691,12 @@ async function getPlayerTournamentHistory(uid, limit = 10, cursorId = null) {
 module.exports = {
     getTournamentView,
     listTournaments,
+    listOwnUnlisted,
+    setCheckIn,
+    checkIn,
+    removeAbsent,
+    addCoOrganizer,
+    removeCoOrganizer,
     createTournament,
     updateTournament,
     register,
