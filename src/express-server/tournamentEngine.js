@@ -380,9 +380,17 @@ function undoForfeits(matches) {
     return matches
 }
 
-function renamePlayer(matches, uid, userName) {
-    const rename = (slot) => (slot && slot.uid === uid ? { ...slot, userName } : slot)
-    return matches.map((m) => ({ ...m, slot1: rename(m.slot1), slot2: rename(m.slot2) }))
+/** Gives a player's places and results to someone else, or to the same player under a new name. */
+function replacePlayer(matches, uid, player) {
+    const inSlot = (slot) => (slot && slot.uid === uid ? makeSlot(player) : slot)
+    const inResult = (other) => (other === uid ? player.uid : other)
+    return matches.map((m) => ({
+        ...m,
+        slot1: inSlot(m.slot1),
+        slot2: inSlot(m.slot2),
+        winnerUid: inResult(m.winnerUid),
+        loserUid: inResult(m.loserUid),
+    }))
 }
 
 /** `out` are the players who were disqualified before. */
@@ -585,7 +593,8 @@ module.exports = {
     advanceMatch,
     assignSlot,
     revertMatch,
-    renamePlayer,
+    getPlacements,
+    replacePlayer,
     disqualifyPlayer,
     bringBackPlayer,
 }

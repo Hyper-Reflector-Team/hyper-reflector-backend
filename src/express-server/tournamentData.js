@@ -4,6 +4,7 @@ const { isDeepStrictEqual } = require('util')
 const engine = require('./tournamentEngine')
 const { InvalidRequestError } = require('./routeHelpers')
 const { createCache } = require('./tournamentCache')
+const { getTags } = require('./playerNames')
 const { cleanStreamLink } = require('./streamLinks')
 const { notifyTournamentChanged } = require('./socketNotifier')
 
@@ -86,9 +87,13 @@ function getTournamentView(tournamentId) {
             ref.collection('matches').get(),
         ])
         if (!doc.exists) refuse('Tournament not found', 404)
+        const signedUp = registrations.docs.map((d) => toPublicRegistration(d.data()))
+        const accounts = signedUp.filter((r) => !r.isGuest && !r.isMock).map((r) => r.uid)
+        // The tournament is worth showing without them.
+        const tags = accounts.length ? await getTags(accounts).catch(() => new Map()) : new Map()
         return {
             tournament: toPublicTournament(doc.id, doc.data()),
-            registrations: inSeedOrder(registrations.docs.map((d) => toPublicRegistration(d.data()))),
+            registrations: inSeedOrder(signedUp).map((r) => (tags.has(r.uid) ? { ...r, tag: tags.get(r.uid) } : r)),
             matches: matches.docs.map((d) => d.data()),
         }
     })
@@ -146,7 +151,8 @@ function writeDifferences(tx, collection, idOf, before, after) {
 
 /**
  * Reads a tournament, lets `work` decide what changes, and saves all of it or nothing.
- * `work` returns any of: tournament (fields to update), registrations, matches (complete lists), placements, result.
+ * `work` returns any of: tournament (fields to update), registrations, matches (complete lists), placements, result,
+ * moved ({ from, to } when one player took the place of another).
  */
 async function changeTournament(tournamentId, work) {
     const ref = tournamentRef(tournamentId)
@@ -165,6 +171,12 @@ async function changeTournament(tournamentId, work) {
         if (changes.tournament) tx.update(ref, changes.tournament)
         if (changes.placements !== undefined) {
             writeHistory(tx, doc.id, tournament, registrations, changes.placements)
+        }
+        if (changes.moved && tournament.status === 'completed') {
+            const { from, to } = changes.moved
+            const placements = engine.getPlacements(changes.matches, getDisqualified(changes.registrations))
+            writeHistory(tx, doc.id, tournament, [from], null)
+            writeHistory(tx, doc.id, tournament, [to], placements)
         }
         return changes.result ?? { ok: true }
     })
@@ -198,7 +210,7 @@ function writeHistory(tx, tournamentId, tournament, registrations, placements) {
                 placement: placed.placement,
                 note: placed.note || null,
                 participantCount: placements.length,
-                completedAt: FieldValue.serverTimestamp(),
+                completedAt: tournament.completedAt ?? FieldValue.serverTimestamp(),
             })
         }
     }
@@ -378,18 +390,50 @@ function cleanPlayerName(name) {
     return cleaned
 }
 
+function requireFreeName(others, userName) {
+    const name = cleanPlayerName(userName)
+    if (others.some((r) => r.userName.toLowerCase() === name.toLowerCase())) refuse(`${name} is already in this tournament`)
+    return name
+}
+
 /** Only in this tournament. Their account keeps its name. */
 const renamePlayer = (tournamentId, { uid, userName }, organizerUid) =>
     changeAsOrganizer(tournamentId, organizerUid, ({ registrations, matches }) => {
         if (!registrations.some((r) => r.uid === uid)) refuse('Player not found', 404)
-        const name = cleanPlayerName(userName)
-        if (registrations.some((r) => r.uid !== uid && r.userName.toLowerCase() === name.toLowerCase())) {
-            refuse(`${name} is already in this tournament`)
-        }
+        const name = requireFreeName(registrations.filter((r) => r.uid !== uid), userName)
         return {
             registrations: registrations.map((r) => (r.uid === uid ? { ...r, userName: name } : r)),
-            matches: engine.renamePlayer(matches, uid, name),
+            matches: engine.replacePlayer(matches, uid, { uid, userName: name }),
         }
+    })
+
+/** `makePlayer` gets everyone else in the tournament. */
+const replacePlayer = (tournamentId, uid, organizerUid, makePlayer) =>
+    changeAsOrganizer(tournamentId, organizerUid, ({ registrations, matches }) => {
+        const from = registrations.find((r) => r.uid === uid)
+        if (!from) refuse('Player not found', 404)
+        const others = registrations.filter((r) => r !== from)
+        const player = makePlayer(others)
+        if (others.some((r) => r.uid === player.uid)) refuse(`${player.userName} is already in this tournament`)
+        const { seed, registeredAt, isDisqualified = false } = from
+        const to = { ...makeRegistration(player), seed, registeredAt, isDisqualified }
+        return {
+            registrations: registrations.map((r) => (r === from ? to : r)),
+            matches: engine.replacePlayer(matches, uid, player),
+            moved: { from, to },
+        }
+    })
+
+/** An account takes over everything a player has in the tournament. */
+async function linkPlayer(tournamentId, { uid, accountUid }, organizerUid) {
+    const account = await findAccount(accountUid)
+    return replacePlayer(tournamentId, uid, organizerUid, () => account)
+}
+
+const unlinkPlayer = (tournamentId, { uid, userName, newUid }, organizerUid) =>
+    replacePlayer(tournamentId, uid, organizerUid, (others) => {
+        if (typeof newUid !== 'string' || !/^guest-[0-9a-f-]{36}$/.test(newUid)) refuse('newUid is not valid')
+        return { uid: newUid, userName: requireFreeName(others, userName), isGuest: true }
     })
 
 /** Adds an account when given a uid, or someone without one when given a name. */
@@ -559,6 +603,8 @@ module.exports = {
     addPlayer,
     addMockPlayers,
     renamePlayer,
+    linkPlayer,
+    unlinkPlayer,
     removePlayer,
     setSeeds,
     generateBracket,

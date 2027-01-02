@@ -41,6 +41,8 @@ function registerTournamentRoutes(app) {
         'add-player': (body, uid) => data.addPlayer(body.tournamentId, { uid: body.uid, name: body.name }, uid),
         'add-mock-players': (body, uid) => data.addMockPlayers(body.tournamentId, body.count, uid),
         'rename-player': (body, uid) => data.renamePlayer(body.tournamentId, body, uid),
+        'link-player': (body, uid) => data.linkPlayer(body.tournamentId, body, uid),
+        'unlink-player': (body, uid) => data.unlinkPlayer(body.tournamentId, body, uid),
         'remove-player': (body, uid) => data.removePlayer(body.tournamentId, body.uid, uid),
         'set-seeds': (body, uid) => data.setSeeds(body.tournamentId, body.uids, uid),
         'generate-bracket': (body, uid) => data.generateBracket(body.tournamentId, uid),

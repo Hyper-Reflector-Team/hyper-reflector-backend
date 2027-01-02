@@ -2,6 +2,7 @@ require('./fixtures/stub-keys')
 const assert = require('assert')
 const Module = require('module')
 const express = require('express')
+const { randomUUID } = require('crypto')
 const { createFirestore, FieldValue } = require('./fixtures/fake-firestore')
 
 const db = createFirestore()
@@ -110,7 +111,8 @@ const tests = {
             'set-seeds': { uids: [] }, 'generate-bracket': {}, start: {}, pause: {}, resume: {}, cancel: {}, delete: {},
             'assign-slot': { matchId: 'w-r1-m1', slotNum: 1 },
             'report-match': { matchId: 'w-r1-m1', winnerUid: 'a' }, 'revert-match': { matchId: 'w-r1-m1' },
-            'rename-player': { uid: await t.uid('A'), userName: 'X' }, disqualify: { uid: await t.uid('A') }, 'bring-back': { uid: await t.uid('A') },
+            'rename-player': { uid: await t.uid('A'), userName: 'X' }, 'link-player': { uid: await t.uid('A'), accountUid: 'kuma' },
+            'unlink-player': { uid: await t.uid('A'), userName: 'X', newUid: `guest-${randomUUID()}` }, disqualify: { uid: await t.uid('A') }, 'bring-back': { uid: await t.uid('A') },
         }
         for (const [path, body] of Object.entries(actions)) {
             await refused(t.as('kuro', path, body), 403, /Only the organizer/)
@@ -308,6 +310,58 @@ const tests = {
         await ok(rename('Kay'))
         assert.strictEqual((await t.view()).matches[0].slot2.userName, 'Kay')
         assert.strictEqual(db.read('users/kuro@mail.test').userName, 'Kuro')
+    },
+    async 'an account can take over a player with all their results, and be taken off again'() {
+        const t = await setUp('single-elim', ['A', 'B', 'C'])
+        const a = await t.uid('A')
+        const link = (uid, accountUid) => t.org('link-player', { uid, accountUid })
+        await ok(t.org('start'))
+        const play = async (slot = 'slot1') => {
+            const match = await t.ready()
+            await ok(t.org('report-match', { matchId: match.id, winnerUid: match[slot].uid, score: slot === 'slot1' ? [3, 1] : [1, 3] }))
+        }
+        await play()
+        const before = await t.view()
+        await refused(link('nobody', 'kuro'), 404, /Player not found/)
+        await refused(link(a, 'nobody'), 404, /User not found/)
+        await ok(link(a, 'kuro'))
+        await refused(link(await t.uid('B'), 'kuro'), 400, /already in this tournament/)
+        await refused(link('kuro', 'kuro').then((r) => (r.status === 200 ? { status: 400, error: 'same' } : r)), 400, /same/)
+        let view = await t.view()
+        assert.deepStrictEqual(view.registrations.map((r) => r.userName), ['Kuro', 'B', 'C'])
+        assert.strictEqual(view.registrations[0].isGuest, false)
+        assert.strictEqual(view.registrations[0].countryCode, 'JP')
+        const swapped = JSON.parse(JSON.stringify(before.matches).replaceAll(a, 'kuro').replaceAll('"A"', '"Kuro"'))
+        assert.deepStrictEqual(view.matches, swapped)
+        while (await t.ready()) await play()
+        assert.strictEqual((await t.view()).tournament.status, 'completed')
+        const placed = history('kuro', t.id)
+        assert.ok(placed)
+
+        await ok(link('kuro', 'kuma'))
+        // The stand-in database counts on between two times saved together.
+        assert.deepStrictEqual({ ...history('kuma', t.id), completedAt: 0 }, { ...placed, completedAt: 0 })
+        assert(history('kuma', t.id).completedAt - placed.completedAt <= 1)
+        assert(!history('kuro', t.id))
+        const unlink = (userName, newUid = `guest-${randomUUID()}`) => t.org('unlink-player', { uid: 'kuma', userName, newUid })
+        await refused(unlink('b'), 400, /already in this tournament/)
+        for (const bad of ['umehara', null, 'guest-x']) await refused(unlink('A', bad), 400, /newUid is not valid/)
+        await ok(unlink('A'))
+        assert(!history('kuma', t.id))
+        view = await t.view()
+        assert(!/kuma|kuro/i.test(JSON.stringify([view.registrations, view.matches])))
+        assert.deepStrictEqual(await t.names(), ['A', 'B', 'C'])
+        assert.strictEqual(view.tournament.status, 'completed')
+    },
+    async 'accounts show the code that tells them apart'() {
+        await rememberPlayer({ uid: 'umehara', tag: '4821' })
+        const t = await setUp('single-elim', ['A'])
+        await ok(t.org('add-player', { uid: 'umehara' }))
+        await ok(t.org('add-player', { uid: 'kuma' }))
+        await searchPlayers('x')
+        await rememberPlayer({ uid: 'umehara', tag: '4821' })
+        await ok(t.org('generate-bracket'))
+        assert.deepStrictEqual((await t.view()).registrations.map((r) => r.tag), [undefined, '4821', undefined])
     },
     async 'players can be disqualified and brought back, which can end and reopen the tournament'() {
         const t = await setUp('single-elim', ['A'])

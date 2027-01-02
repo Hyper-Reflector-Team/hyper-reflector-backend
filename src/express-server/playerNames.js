@@ -37,6 +37,12 @@ async function rememberPlayer(player) {
     if (players) addPlayer(players, player)
 }
 
+/** The codes of these players, by uid. */
+async function getTags(uids) {
+    const players = await loadPlayers()
+    return new Map(uids.flatMap((uid) => (players.get(uid)?.tag ? [[uid, players.get(uid).tag]] : [])))
+}
+
 const simplify = (name) => name.toLowerCase().replace(/[\s_-]+/g, '')
 
 /** How many letters must be added, removed, replaced or swapped with a neighbour to turn one word into the other. */
@@ -94,4 +100,4 @@ async function searchPlayers(text, limit = MAX_RESULTS) {
         .map(({ player }) => player)
 }
 
-module.exports = { matchScore, rememberPlayer, searchPlayers, simplify }
+module.exports = { getTags, matchScore, rememberPlayer, searchPlayers, simplify }
