@@ -1,4 +1,5 @@
 const { getAuth } = require('firebase-admin/auth')
+const { getPunishments } = require('./punishments')
 
 class InvalidRequestError extends Error {
     constructor(message, status = 400) {
@@ -13,7 +14,8 @@ function sendError(req, res, err) {
     res.status(500).json({ error: 'Server error' })
 }
 
-function withUser(handler) {
+/** Every route that needs a login goes through here, which is also what keeps banned players out. */
+function withUser(handler, { allowBanned = false } = {}) {
     return async (req, res) => {
         let user
         try {
@@ -24,6 +26,8 @@ function withUser(handler) {
         }
 
         try {
+            const { ban } = allowBanned ? {} : await getPunishments(user.uid)
+            if (ban) return res.status(403).json({ error: 'banned', reason: ban.reason, until: ban.until })
             await handler(req, res, user)
         } catch (err) {
             sendError(req, res, err)

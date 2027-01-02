@@ -4,7 +4,7 @@ import { randomUUID } from 'crypto';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import { connectedUsers, lobbyMeta, lobbies, userLobby, activeMatches, userSubscriptions, rankQueue, tournamentSubscriptions } from './state';
-import { AugmentedWebSocket, ConnectedUser, MessageContext, SignalMessage, SocketUser } from './types';
+import { AugmentedWebSocket, ChallengeMessage, ConnectedUser, MessageContext, SignalMessage, SocketUser } from './types';
 import {
     broadcastKillPeer,
     broadcastLobbyCounts,
@@ -23,9 +23,17 @@ import {
     toPublicUser,
 } from './services/lobby';
 import { API_URL, DEFAULT_LOBBY_ID, GUEST_TICKET_TTL_MS, JOIN_REFUSED_CLOSE_CODE, RECORD_MATCHES } from './config';
-import { handleEstimatePing, populateGeoForUser } from './services/ping';
+import { populateGeoForUser } from './services/ping';
+import { updateConnection } from './services/connection';
+import { handleRelayPingMessage, measuredPing } from './services/relay-pings';
+import { beginAddressSwap, createMatchLogins, endAddressSwap, RelayLogins, renewMatchLogin, setMatchAddress } from './services/match-relay';
+import { sendRelayProblem } from './services/relay-status';
+import { estimatePing } from './services/ping-estimate';
 import { verifyLogin } from './services/auth';
-import { fetchProfile, PLACEHOLDER_PROFILE, retryProfile } from './services/profile';
+import { closeRateLimited, failedLogins, lobbyChat, newLobbies } from './services/ip-limits';
+import { fetchProfile, onRightsChange, PLACEHOLDER_PROFILE, retryProfile, sendRights } from './services/profile';
+import { addressBlockedUntil, closeBanned, rememberAddress, updateAddressBlock } from './services/bans';
+import { findMessage, forgetMessage, logDeletedMessage, rememberMessage } from './services/deleted-messages';
 import { getPlayer, Guest, isGuest, removeGuest, setPlayerMatch } from './services/guests';
 import { cancelCodesFor, handleCodeMessage, isCodeMessage } from './services/match-codes';
 import { endStream, forgetStreamUser, handleStreamMessage, isStreamMessage, streamInfo } from './services/streams';
@@ -34,12 +42,15 @@ import {
     clearChallengesBetween,
     clearChallengesFor,
     consumeAcceptedChallenge,
+    onChallengeOver,
     recordChallenge,
 } from './services/challenges';
 
 const serverInfo = require('../../keys/server.ts');
 const { createMatchTicket, requireMatchSecret } = require('../shared/match-ticket');
 const { startRecording } = require('../shared/replay-appliance');
+const { isOwner, isStaff } = require('../shared/roles');
+const { isActive } = require('../shared/punishment');
 
 const MATCH_SECRET = requireMatchSecret(serverInfo);
 const HOLEPUNCH_PORT = Number(serverInfo.PUNCH_PORT ?? 33334);
@@ -80,6 +91,7 @@ type PendingRankMatch = {
     uidB: string;
     gameName: string;
     accepted: Set<string>;
+    isStarting?: boolean;
     timeout: NodeJS.Timeout;
 };
 const pendingRankMatches = new Map<string, PendingRankMatch>();
@@ -90,6 +102,7 @@ setInterval(() => {
     for (const [matchId, match] of activeMatches.entries()) {
         if (now - match.startedAt > ACTIVE_MATCH_TTL_MS) {
             activeMatches.delete(matchId);
+            endAddressSwap(matchId);
             match.players.forEach(p => setPlayerMatch(p.uid, undefined));
         }
     }
@@ -112,6 +125,8 @@ function sendToUser(uid: string, payload: unknown) {
     if (!target?.ws || target.ws.readyState !== WebSocket.OPEN) return;
     target.ws.send(JSON.stringify(payload));
 }
+
+onChallengeOver((uid, otherUid, reason) => sendToUser(uid, { type: 'challenge-over', with: otherUid, reason }));
 
 // Tournament viewer relay — pure pub/sub, no tournament data touches this file.
 // Actual tournament state lives in Firestore, written only via the Express
@@ -249,7 +264,7 @@ function clientFields(user: SocketUser | undefined): Partial<ConnectedUser> {
         lastKnownPings: pings
             .filter((entry) => typeof entry?.id === 'string' && ['number', 'string'].includes(typeof entry.ping))
             .slice(0, MAX_CLIENT_PINGS)
-            .map(({ id, ping, isUnstable }) => ({ id, ping, isUnstable: isUnstable === true })),
+            .map(({ id, ping }) => ({ id, ping })),
     };
 }
 
@@ -260,6 +275,28 @@ export function endPlayerSession(uid: string, wss: WebSocketServer, reason: stri
     cancelCodesFor(uid);
     forceCloseMatchForUser(uid, wss, reason);
     forgetStreamUser(uid);
+}
+
+/** Everything that has to happen when a player is gone. */
+export function forgetPlayer(uid: string, wss: WebSocketServer) {
+    endPlayerSession(uid, wss, 'connection-closed');
+    connectedUsers.delete(uid);
+    userLobby.delete(uid);
+    removeUserFromAllLobbies(uid, wss);
+    broadcastLobbyCounts(wss);
+}
+
+/** Puts role, mute and ban changes into effect for players who are already online. */
+export function watchRights(wss: WebSocketServer) {
+    onRightsChange((uid, ban) => {
+        const user = connectedUsers.get(uid);
+        if (!user) return;
+        updateAddressBlock(uid, ban);
+        if (!isActive(ban)) return sendRights(user);
+        forgetPlayer(uid, wss);
+        user.ws.uid = undefined;
+        closeBanned(user.ws, ban!);
+    });
 }
 
 export function endGuestSession(ws: AugmentedWebSocket, wss: WebSocketServer, reason: string) {
@@ -277,8 +314,8 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
 
     if (isCodeMessage(message)) {
         let starting: Promise<void> | undefined;
-        handleCodeMessage(ctx, message, (hostUid, joinerUid, gameName) => {
-            starting = startCodeMatch(hostUid, joinerUid, gameName, ctx.wss);
+        handleCodeMessage(ctx, message, (hostUid, joinerUid, gameName, isDirect) => {
+            starting = startCodeMatch(hostUid, joinerUid, gameName, isDirect, ctx.wss);
         });
         await starting;
         return;
@@ -321,25 +358,34 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
             break;
         }
         case 'sendMessage':
-            await handleSendMessage(uid, message.sender?.lobbyId, message.message, message.messageId);
+            if (!isMuted(uid) && isWithinLimit(ctx, lobbyChat, 'chat')) {
+                await handleSendMessage(uid, message.sender?.lobbyId, message.message, message.messageId);
+            }
+            break;
+        case 'delete-message':
+            handleDeleteMessage(uid, message);
             break;
         case 'matchEnd':
             forceCloseMatchForUser(uid, ctx.wss, 'match-end-event');
             break;
-        case 'webrtc-ping-offer':
-        case 'webrtc-ping-answer':
-        case 'webrtc-ping-decline':
-        case 'webrtc-ping-candidate':
-            forwardWebRtc(ctx, message);
+        case 'challenge':
+        case 'challenge-accept':
+        case 'challenge-decline':
+            forwardChallenge(uid, message);
             break;
-        case 'peer-latency-offer':
-        case 'peer-latency-answer':
-        case 'peer-latency-decline':
-        case 'peer-latency-candidate':
-            forwardWebRtc(ctx, message);
+        case 'connection-quality':
+            updateConnection(uid, message);
             break;
-        case 'estimate-ping-users':
-            await handleEstimatePing(ctx, uid, message.data);
+        case 'match-relay-address':
+            setMatchAddress(uid, message.matchId, message.address);
+            break;
+        case 'match-relay-renew':
+            await renewMatchLogin(uid, message.ticket);
+            break;
+        case 'relay-ping-login':
+        case 'relay-ping-address':
+        case 'relay-ping-results':
+            await handleRelayPingMessage(uid, message);
             break;
         case 'mini-game-challenge':
             await handleMiniGameChallenge(uid, message);
@@ -387,7 +433,10 @@ export async function handleMessage(ctx: MessageContext, message: SignalMessage)
 
 async function handleJoin(ctx: MessageContext, message: Extract<SignalMessage, { type: 'join' }>) {
     const { idToken, lobbyId: preferredLobbyId, pass } = message;
-    const uid = await verifyLogin(idToken);
+    const address = ctx.ws.address!;
+    if (failedLogins.isBlocked(address)) return closeRateLimited(ctx.ws);
+    const { uid, isBadToken } = await verifyLogin(idToken);
+    if (isBadToken) failedLogins.hit(address);
     if (ctx.ws.readyState !== WebSocket.OPEN) return;
     if (!uid || (ctx.ws.uid && ctx.ws.uid !== uid)) {
         ctx.ws.send(JSON.stringify({ type: 'join-refused' }));
@@ -395,8 +444,14 @@ async function handleJoin(ctx: MessageContext, message: Extract<SignalMessage, {
         return;
     }
 
-    const profile = await fetchProfile(uid);
+    const loaded = await fetchProfile(uid);
+    const profile = loaded?.profile;
     if (ctx.ws.readyState !== WebSocket.OPEN) return;
+    if (loaded) updateAddressBlock(uid, loaded.ban, address);
+    if (loaded?.ban) return closeBanned(ctx.ws, loaded.ban);
+    const blockedUntil = profile?.isModerator || isOwner(uid) ? null : addressBlockedUntil(address);
+    if (blockedUntil) return closeBanned(ctx.ws, { until: blockedUntil, isNetwork: true });
+    rememberAddress(uid, address);
 
     endGuestSession(ctx.ws, ctx.wss, 'logged-in');
     ctx.ws.uid = uid;
@@ -434,6 +489,8 @@ async function handleJoin(ctx: MessageContext, message: Extract<SignalMessage, {
     };
 
     connectedUsers.set(uid, connectedUser);
+    sendRights(connectedUser);
+    sendRelayProblem(ctx.ws);
     if (!profile) retryProfile(uid);
 
     if (!isAllowed) {
@@ -527,6 +584,17 @@ async function handleUpdateSocketState(
     broadcastUserListForUser(data.uid);
 }
 
+/** Counts an action against the player's IP address, and tells them when they have to wait. */
+function isWithinLimit({ ws }: MessageContext, limiter: typeof lobbyChat, action: 'chat' | 'new-lobby') {
+    const address = ws.address!;
+    if (limiter.isBlocked(address)) {
+        ws.send(JSON.stringify({ type: 'rate-limited', action }));
+        return false;
+    }
+    limiter.hit(address);
+    return true;
+}
+
 async function handleCreateLobby(
     ctx: MessageContext,
     message: Extract<SignalMessage, { type: 'createLobby' }>
@@ -539,6 +607,7 @@ async function handleCreateLobby(
         ctx.ws.send(JSON.stringify({ type: 'error', message: 'Lobby already exists' }));
         return;
     }
+    if (!isWithinLimit(ctx, newLobbies, 'new-lobby')) return;
 
     cancelLobbyTimeout(lobbyId);
 
@@ -608,6 +677,12 @@ async function handleRequestMatch(
 
     const challengerSlot = preferredSlot === 1 ? 1 : 0;
     const opponentSlot = challengerSlot === 0 ? 1 : 0;
+    const relay = await createMatchLogins([challengerId, opponentId]);
+    if (relay.errors) {
+        sendToUser(challengerId, { type: 'match-start-error', challengerId, opponentId, reason: relay.errors[0] });
+        sendToUser(opponentId, { type: 'match-start-error', challengerId, opponentId, reason: relay.errors[1] });
+        return;
+    }
     // Players can leave while this waits, so they are only looked up afterwards.
     const replay = await recordMatch(gameName, challengerSlot === 0 ? [challengerId, opponentId] : [opponentId, challengerId]);
 
@@ -669,7 +744,8 @@ async function handleRequestMatch(
         replay,
     };
 
-    const sendMatchStart = (recipient: ConnectedUser, playerSlot: 0 | 1, opponentUid: string) => {
+    beginAddressSwap(matchId, [challengerId, opponentId]);
+    const sendMatchStart = (recipient: ConnectedUser, playerSlot: 0 | 1, opponentUid: string, login: RelayLogins[0]) => {
         if (!recipient.ws || recipient.ws.readyState !== WebSocket.OPEN) {
             return;
         }
@@ -679,13 +755,14 @@ async function handleRequestMatch(
                 ...basePayload,
                 playerSlot,
                 opponentUid,
+                relay: login,
                 ticket: issueTicket(matchId, recipient.uid, opponentUid, playerSlot, { replay }),
             })
         );
     };
 
-    sendMatchStart(resolvedChallenger, challengerSlot, opponentId);
-    sendMatchStart(resolvedOpponent, opponentSlot, challengerId);
+    sendMatchStart(resolvedChallenger, challengerSlot, opponentId, relay.logins[0]);
+    sendMatchStart(resolvedOpponent, opponentSlot, challengerId, relay.logins[1]);
 
     const now = Date.now();
     activeMatches.set(matchId, {
@@ -781,43 +858,48 @@ async function handleSendMessage(uid: string, viewedLobbyId: unknown, message: s
 
     // Stamp the resolved lobbyId onto the sender so the broadcast carries it
     const senderWithLobby: ConnectedUser = { ...connectedSender, lobbyId };
-    broadcastUserMessage(lobbyId, trimmedMessage, senderWithLobby, messageId);
+    const id = rememberMessage(lobbyId, messageId, {
+        senderUid: uid,
+        senderName: connectedSender.userName ?? uid,
+        text: trimmedMessage,
+    });
+    broadcastUserMessage(lobbyId, trimmedMessage, senderWithLobby, id);
 }
 
-function forwardWebRtc(ctx: MessageContext, message: Extract<
-    SignalMessage,
-    {
-        type:
-            | 'webrtc-ping-offer'
-            | 'webrtc-ping-answer'
-            | 'webrtc-ping-decline'
-            | 'webrtc-ping-candidate'
-            | 'peer-latency-offer'
-            | 'peer-latency-answer'
-            | 'peer-latency-decline'
-            | 'peer-latency-candidate';
-    }
->) {
-    if (message.to === message.from) return;
+/** Muted players are reminded each time they try to say something. */
+function isMuted(uid: string): boolean {
+    const user = connectedUsers.get(uid);
+    if (!user || !isActive(user.mute)) return false;
+    sendToUser(uid, { type: 'muted', until: user.mute!.until, reason: user.mute!.reason });
+    return true;
+}
 
-    // The client claims to be `from` — refuse to relay unless that matches the
-    // uid this socket actually joined as, so one client can't impersonate another
-    // in challenge/ping signaling.
-    if (!ctx.ws.uid || message.from !== ctx.ws.uid) {
-        ctx.logger.warn(`Rejected forged ${message.type}: socket uid "${ctx.ws.uid}" claimed from "${message.from}"`);
+function handleDeleteMessage(uid: string, { lobbyId, messageId }: Extract<SignalMessage, { type: 'delete-message' }>) {
+    const role = connectedUsers.get(uid)?.role;
+    const message = isStaff(role) ? findMessage(lobbyId, messageId) : undefined;
+    if (!message) return;
+    const isByStaff = connectedUsers.get(message.senderUid)?.isModerator || isOwner(message.senderUid);
+    if (role !== 'owner' && message.senderUid !== uid && isByStaff) return;
+    forgetMessage(lobbyId, messageId);
+    lobbies.get(lobbyId)?.forEach((_, member) => sendToUser(member, { type: 'message-deleted', lobbyId, messageId }));
+    logDeletedMessage(uid, message);
+}
+
+function forwardChallenge(from: string, { type, to, lobbyId }: ChallengeMessage) {
+    if (typeof to !== 'string' || to === from) return;
+    if (connectedUsers.get(to)?.ws.readyState !== WebSocket.OPEN) {
+        if (type !== 'challenge-decline') sendToUser(from, { type: 'challenge-over', with: to, reason: 'left' });
         return;
     }
 
-    const targetUser = connectedUsers.get(message.to);
-    if (!targetUser) return;
+    if (type === 'challenge') recordChallenge(from, to);
+    if (type === 'challenge-accept' && !acceptChallenge(to, from)) {
+        sendToUser(from, { type: 'challenge-over', with: to, reason: 'expired' });
+        return;
+    }
+    if (type === 'challenge-decline') clearChallengesBetween(from, to);
 
-    if (targetUser.ws.readyState !== WebSocket.OPEN) return;
-
-    if (message.type === 'webrtc-ping-offer') recordChallenge(message.from, message.to);
-    if (message.type === 'webrtc-ping-answer') acceptChallenge(message.to, message.from);
-    if (message.type === 'webrtc-ping-decline') clearChallengesBetween(message.from, message.to);
-
-    targetUser.ws.send(JSON.stringify(message));
+    sendToUser(to, { type, from, lobbyId: typeof lobbyId === 'string' ? lobbyId : undefined });
 }
 
 const RPS_RULES: Record<MiniGameChoice, MiniGameChoice> = {
@@ -1136,6 +1218,7 @@ function forceCloseMatchForUser(
     }
     const match = activeMatches.get(matchId);
     activeMatches.delete(matchId);
+    endAddressSwap(matchId);
     endStream(matchId);
 
     const participants = match?.players ?? [{ uid, playerSlot: 0 as 0 | 1 }];
@@ -1231,6 +1314,11 @@ function handleUpdateLobbyGame(
 
 // ── Ranked queue matching ─────────────────────────────────────────────────────
 
+/** What the two measured through Cloudflare, otherwise an estimate. */
+function rankedPing(a: ConnectedUser, b: ConnectedUser): number | null {
+    return measuredPing(a.uid, b.uid) ?? estimatePing(a, b);
+}
+
 function tryRankMatch(_wss: WebSocketServer) {
     const entries = [...rankQueue.values()].filter(e => connectedUsers.has(e.uid));
     if (entries.length < 2) return;
@@ -1249,13 +1337,7 @@ function tryRankMatch(_wss: WebSocketServer) {
             const eloDiff = Math.abs(a.elo - b.elo);
             const sameCountry = a.countryCode && b.countryCode && a.countryCode === b.countryCode;
 
-            const pingEntry =
-                a.lastKnownPings.find(p => p.id === b.uid) ??
-                b.lastKnownPings.find(p => p.id === a.uid);
-            const rawPing = pingEntry?.ping ?? 999;
-            const pingMs = typeof rawPing === 'string' ? parseFloat(rawPing) : rawPing;
-
-            const score = eloDiff + (sameCountry ? 0 : 300) + (Number.isFinite(pingMs) ? pingMs : 999);
+            const score = eloDiff + (sameCountry ? 0 : 300) + (rankedPing(connectedUsers.get(a.uid)!, connectedUsers.get(b.uid)!) ?? 999);
 
             if (score < bestScore) {
                 bestScore = score;
@@ -1280,14 +1362,7 @@ function tryRankMatch(_wss: WebSocketServer) {
     connectedUsers.set(bestA, { ...userA, isRankQueued: false } as ConnectedUser);
     connectedUsers.set(bestB, { ...userB, isRankQueued: false } as ConnectedUser);
 
-    // Compute ping between the two players
-    const pingEntry =
-        userA.lastKnownPings?.find(p => p.id === bestB) ??
-        userB.lastKnownPings?.find(p => p.id === bestA);
-    const rawPing = pingEntry?.ping ?? null;
-    const pingMs = rawPing !== null
-        ? (typeof rawPing === 'string' ? parseFloat(rawPing) : rawPing)
-        : null;
+    const ping = rankedPing(userA, userB);
 
     const matchId = randomUUID();
 
@@ -1296,14 +1371,16 @@ function tryRankMatch(_wss: WebSocketServer) {
         userName: userA.userName ?? 'Unknown',
         countryCode: userA.countryCode ?? '',
         accountElo: typeof userA.accountElo === 'number' ? userA.accountElo : 1200,
-        ping: Number.isFinite(pingMs as number) ? pingMs : null,
+        ping,
+        connectionQuality: userA.connectionQuality,
     };
     const playerInfoB = {
         uid: bestB,
         userName: userB.userName ?? 'Unknown',
         countryCode: userB.countryCode ?? '',
         accountElo: typeof userB.accountElo === 'number' ? userB.accountElo : 1200,
-        ping: Number.isFinite(pingMs as number) ? pingMs : null,
+        ping,
+        connectionQuality: userB.connectionQuality,
     };
 
     // 30-second confirmation window — auto-cancel if neither accepts in time
@@ -1344,13 +1421,21 @@ async function handleRankQueueAccept(ctx: MessageContext, message: Extract<Signa
 
     pending.accepted.add(uid);
 
-    if (pending.accepted.has(pending.uidA) && pending.accepted.has(pending.uidB)) {
+    if (pending.accepted.has(pending.uidA) && pending.accepted.has(pending.uidB) && !pending.isStarting) {
+        pending.isStarting = true;
         clearTimeout(pending.timeout);
+        const relay = await createMatchLogins([pending.uidA, pending.uidB]);
         const replay = await recordMatch(pending.gameName, [pending.uidA, pending.uidB]);
-        // Gone if a player left or declined in the meantime, or if a repeated accept already started it.
-        if (pendingRankMatches.get(matchId) !== pending) return;
-        pendingRankMatches.delete(matchId);
-        startRankedMatch(pending.uidA, pending.uidB, ctx.wss, replay, pending.gameName, matchId);
+        // Gone if a player left or declined in the meantime.
+        const isGone = pendingRankMatches.get(matchId) !== pending;
+        if (!isGone) pendingRankMatches.delete(matchId);
+        if (isGone) return;
+        if (relay.errors) {
+            sendToUser(pending.uidA, { type: 'match-start-error', reason: relay.errors[0] });
+            sendToUser(pending.uidB, { type: 'match-start-error', reason: relay.errors[1] });
+            return;
+        }
+        startRankedMatch(pending.uidA, pending.uidB, ctx.wss, replay, relay.logins, pending.gameName, matchId);
     }
 }
 
@@ -1375,6 +1460,7 @@ function startRankedMatch(
     uidB: string,
     wss: WebSocketServer,
     replay: Recording,
+    logins: RelayLogins,
     gameName?: string,
     matchId?: string
 ) {
@@ -1388,6 +1474,7 @@ function startRankedMatch(
     const resolvedGameName = gameName ?? null;
     const lobbyId = DEFAULT_LOBBY_ID;
     const serverPort = Number(serverInfo.PUNCH_PORT ?? 0) || 33334;
+    beginAddressSwap(resolvedMatchId, [uidA, uidB]);
 
     const basePayload = {
         type: 'match-start',
@@ -1403,11 +1490,11 @@ function startRankedMatch(
 
     if (userA.ws?.readyState === WebSocket.OPEN) {
         const ticket = issueTicket(resolvedMatchId, uidA, uidB, 0, { ranked: true, replay });
-        userA.ws.send(JSON.stringify({ ...basePayload, playerSlot: 0, opponentUid: uidB, ticket }));
+        userA.ws.send(JSON.stringify({ ...basePayload, playerSlot: 0, opponentUid: uidB, relay: logins[0], ticket }));
     }
     if (userB.ws?.readyState === WebSocket.OPEN) {
         const ticket = issueTicket(resolvedMatchId, uidB, uidA, 1, { ranked: true, replay });
-        userB.ws.send(JSON.stringify({ ...basePayload, playerSlot: 1, opponentUid: uidA, ticket }));
+        userB.ws.send(JSON.stringify({ ...basePayload, playerSlot: 1, opponentUid: uidA, relay: logins[1], ticket }));
     }
 
     activeMatches.set(resolvedMatchId, {
@@ -1430,7 +1517,14 @@ function startRankedMatch(
 }
 
 /** The player who made the code is player 1. Works for any mix of guests and logged-in players. */
-async function startCodeMatch(hostUid: string, joinerUid: string, gameName: string, wss: WebSocketServer) {
+async function startCodeMatch(hostUid: string, joinerUid: string, gameName: string, isDirectChosen: boolean, wss: WebSocketServer) {
+    const isDirect = isDirectChosen || isGuest(hostUid) || isGuest(joinerUid);
+    const relay = isDirect ? undefined : await createMatchLogins([hostUid, joinerUid]);
+    if (relay?.errors) {
+        sendToUser(hostUid, { type: 'code-error', reason: relay.errors[0] });
+        sendToUser(joinerUid, { type: 'code-error', reason: relay.errors[1] });
+        return;
+    }
     const replay = await recordMatch(gameName, [hostUid, joinerUid]);
     const found = [getPlayer(hostUid), getPlayer(joinerUid)];
     if (found.some((player) => !player || player.currentMatchId || player.ws.readyState !== WebSocket.OPEN)) {
@@ -1448,6 +1542,8 @@ async function startCodeMatch(hostUid: string, joinerUid: string, gameName: stri
         connectedUsers.set(uid, { ...connectedUsers.get(uid)!, isRankQueued: false });
     }
 
+    if (relay) beginAddressSwap(matchId, [hostUid, joinerUid]);
+
     players.forEach((player, index) => {
         const slot = index as 0 | 1;
         const opponentUid = players[1 - index].uid;
@@ -1464,6 +1560,8 @@ async function startCodeMatch(hostUid: string, joinerUid: string, gameName: stri
                 opponentUid,
                 playerSlot: slot,
                 hasGuest,
+                isDirect,
+                relay: relay?.logins?.[slot],
                 replay,
                 ticket: issueTicket(matchId, player.uid, opponentUid, slot, {
                     ttlMs: hasGuest ? GUEST_TICKET_TTL_MS : undefined,

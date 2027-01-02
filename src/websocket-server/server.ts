@@ -6,20 +6,22 @@ import {
     MAX_MESSAGE_BYTES,
     SIGNAL_PORT,
 } from './config';
+import { admitConnection, admitMessage, closeRateLimited } from './services/ip-limits';
+import { extractClientIp } from './services/ping';
+import { addressKey } from './services/rate-limit';
+import { watchRelay } from './services/relay-status';
 import { refreshProfile } from './services/profile';
 import { onStreamChange } from './services/streams';
-import { announceTournamentChange, broadcastMatchListSnapshot, handleMessage, endGuestSession, endPlayerSession } from './message-handler';
-import { connectedUsers, userLobby } from './state';
+import { announceTournamentChange, broadcastMatchListSnapshot, endGuestSession, forgetPlayer, handleMessage, watchRights } from './message-handler';
+import { connectedUsers } from './state';
 import { AugmentedWebSocket, MessageContext, SignalMessage } from './types';
-import {
-    removeUserFromAllLobbies,
-    broadcastLobbyCounts,
-} from './services/lobby';
 
 const serverInfo = require('../../keys/server.ts');
 const { hasServerSecret, requireServerSecret } = require('../shared/server-secret');
 
 requireServerSecret(serverInfo);
+
+const REFUSED_CLOSE_GRACE_MS = 2_000;
 
 const server = http.createServer();
 const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
@@ -90,6 +92,13 @@ wss.on('connection', (ws, req) => {
         console.warn('Websocket connection error', augmented.uid ?? 'not joined', error.message);
     });
 
+    if (!admitConnection(augmented, addressKey(extractClientIp(req)))) {
+        closeRateLimited(augmented);
+        // Whoever ignores the close would otherwise keep the connection for another 30 seconds.
+        setTimeout(() => ws.terminate(), REFUSED_CLOSE_GRACE_MS).unref();
+        return;
+    }
+
     ws.on('pong', () => {
         augmented.isAlive = true;
         if (augmented.uid) {
@@ -114,6 +123,7 @@ wss.on('connection', (ws, req) => {
     let joining = Promise.resolve();
 
     ws.on('message', async (raw) => {
+        if (augmented.isBanned || !admitMessage(augmented)) return;
         let payload: SignalMessage;
 
         try {
@@ -129,7 +139,7 @@ wss.on('connection', (ws, req) => {
             return;
         }
         await joining;
-        await handle(payload);
+        if (!augmented.isBanned) await handle(payload);
     });
 
     ws.on('close', () => {
@@ -139,14 +149,12 @@ wss.on('connection', (ws, req) => {
         const stored = connectedUsers.get(augmented.uid);
         if (stored && stored.ws !== augmented) return;
 
-        endPlayerSession(augmented.uid, wss, 'connection-closed');
-        connectedUsers.delete(augmented.uid);
-        userLobby.delete(augmented.uid);
-
-        removeUserFromAllLobbies(augmented.uid, wss);
-        broadcastLobbyCounts(wss);
+        forgetPlayer(augmented.uid, wss);
     });
 });
+
+watchRights(wss);
+watchRelay();
 
 const STREAM_CHANGE_DELAY_MS = 500;
 let streamChange: NodeJS.Timeout | undefined;

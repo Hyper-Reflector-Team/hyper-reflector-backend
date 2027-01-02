@@ -55,8 +55,8 @@ async function connect(uid: string, port: number, isGuest = false): Promise<Clie
 }
 
 async function challenge(a: Client, b: Client, options = {}, settle?: number) {
-    await send(a, { type: 'webrtc-ping-offer', from: a.uid, to: b.uid, offer: {} });
-    await send(b, { type: 'webrtc-ping-answer', from: b.uid, to: a.uid, answer: {} });
+    await send(a, { type: 'challenge', to: b.uid });
+    await send(b, { type: 'challenge-accept', to: a.uid });
     await send(a, { type: 'request-match', challengerId: a.uid, opponentId: b.uid, gameName: GAME, ...options }, settle);
 }
 

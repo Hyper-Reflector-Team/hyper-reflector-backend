@@ -6,6 +6,7 @@ Module._load = function (request, ...rest) {
         return {
             COTURN_IP: '127.0.0.1',
             API_PORT: process.env.TEST_KEYS_API_PORT || '9',
+            OWNER_UIDS: ['owner', 'owner-2'],
             SERVER_SECRET: process.env.TEST_KEYS_NO_SECRET ? undefined : 'stub-secret',
             MATCH_SECRET: process.env.TEST_KEYS_NO_MATCH_SECRET ? undefined : 'stub-match-secret-'.repeat(2),
         }

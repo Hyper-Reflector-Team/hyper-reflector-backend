@@ -1,8 +1,13 @@
 import { isIPv6 } from 'net';
 
-/** Allows `limit` hits per window. Reaching the limit blocks the key for a full window from that moment. */
-export function createRateLimiter(limit: number, windowMs: number) {
+/**
+ * Allows `limit` hits per window, or a multiple of it for keys with a higher `factorFor`. Reaching the limit
+ * blocks the key for a full window from that moment.
+ */
+export function createRateLimiter(limit: number, windowMs: number, factorFor: (key: string) => number = () => 1) {
     const entries = new Map<string, { hits: number; resetAt: number }>();
+
+    const isReached = (key: string, hits: number) => hits >= limit && hits >= limit * factorFor(key);
 
     const current = (key: string, now: number) => {
         const entry = entries.get(key);
@@ -17,12 +22,15 @@ export function createRateLimiter(limit: number, windowMs: number) {
     }, windowMs).unref();
 
     return {
-        isBlocked: (key: string, now = Date.now()) => (current(key, now)?.hits ?? 0) >= limit,
+        isBlocked: (key: string, now = Date.now()) => isReached(key, current(key, now)?.hits ?? 0),
+        /** Returns the hits so far. */
         hit(key: string, now = Date.now()) {
             const entry = current(key, now) ?? { hits: 0, resetAt: now + windowMs };
+            const wasReached = isReached(key, entry.hits);
             entry.hits++;
-            if (entry.hits === limit) entry.resetAt = now + windowMs;
+            if (!wasReached && isReached(key, entry.hits)) entry.resetAt = now + windowMs;
             entries.set(key, entry);
+            return entry.hits;
         },
     };
 }

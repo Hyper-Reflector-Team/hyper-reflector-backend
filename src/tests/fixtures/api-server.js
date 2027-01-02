@@ -2,6 +2,8 @@ const Module = require('module')
 
 const users = new Map([
     ['player@test', { uid: 'player', userEmail: 'player@test', userName: 'Player', accountElo: 1200 }],
+    ['owner@test', { uid: 'owner', userEmail: 'owner@test', userName: 'Boss' }],
+    ['old-admin@test', { uid: 'old-admin', userEmail: 'old-admin@test', userName: 'Former', role: 'admin' }],
 ])
 
 function requireString(value) {
@@ -22,7 +24,7 @@ function query(rows, matches = () => true) {
     return {
         doc: (id) => docRef(rows, id),
         where: (key, _operator, value) => {
-            requireString(value)
+            if (typeof value !== 'boolean') requireString(value)
             return query(rows, (row) => matches(row) && row[key] === value)
         },
         limit: () => query(rows, matches),
@@ -39,8 +41,8 @@ const stubs = {
     'firebase-admin/auth': {
         getAuth: () => ({
             verifyIdToken: async (token) => {
-                if (token !== 'player') throw new Error('invalid token')
-                return { uid: 'player', email: 'player@test' }
+                if (!['player', 'owner', 'old-admin'].includes(token)) throw new Error('invalid token')
+                return { uid: token, email: `${token}@test` }
             },
         }),
     },

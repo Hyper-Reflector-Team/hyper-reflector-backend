@@ -82,9 +82,9 @@ function setQueued(client: Client, value: boolean) {
 }
 
 async function acceptChallenge(challenger: Client, opponent: Client) {
-    send(challenger, { type: 'webrtc-ping-offer', from: challenger.uid, to: opponent.uid, offer: {} });
+    send(challenger, { type: 'challenge', to: opponent.uid });
     await sleep(SETTLE_MS);
-    send(opponent, { type: 'webrtc-ping-answer', from: opponent.uid, to: challenger.uid, answer: {} });
+    send(opponent, { type: 'challenge-accept', to: challenger.uid });
     await sleep(SETTLE_MS);
 }
 
@@ -165,12 +165,19 @@ async function testImpersonation() {
     send(evil, { type: 'subscribeLobby', lobbyId: 'evil-side', user: asVictim });
     await sleep(SETTLE_MS);
     check("lobbies can't be joined for someone else", !JSON.stringify(victim.messages).includes('"lobbyId":"evil-'));
-    send(friend, { type: 'webrtc-ping-offer', from: friend.uid, to: victim.uid, offer: {} });
+    send(friend, { type: 'challenge', to: victim.uid });
     await sleep(SETTLE_MS);
     check(
         "creating a lobby can't take over a connection",
-        ofType(victim, 'webrtc-ping-offer').length === 1 && ofType(evil, 'webrtc-ping-offer').length === 0
+        ofType(victim, 'challenge').length === 1 && ofType(evil, 'challenge').length === 0
     );
+
+    send(evil, { type: 'challenge', from: victim.uid, to: friend.uid, candidate: '203.0.113.7' });
+    send(evil, { type: 'webrtc-ping-candidate', from: evil.uid, to: friend.uid, candidate: '203.0.113.7' });
+    await sleep(SETTLE_MS);
+    const [challenge, ...others] = ofType(friend, 'challenge');
+    check('challenges come from the sender', challenge?.from === 'evil' && others.length === 0);
+    check("challenges can't carry an address", !JSON.stringify(friend.messages).includes('203.0.113.7'));
 
     send(evil, { type: 'changeLobby', newLobbyId: 'evil-lobby', user: asVictim });
     await sleep(SETTLE_MS);
@@ -238,19 +245,19 @@ async function testMatchConsent() {
     await sleep(SETTLE_MS);
     check('a match needs an accepted challenge', starts() === 0 && ofType(a, 'match-start-error').length === 1);
 
-    send(b, { type: 'webrtc-ping-answer', from: b.uid, to: a.uid, answer: {} });
+    send(b, { type: 'challenge-accept', to: a.uid });
     requestMatch(b, b, a);
     await sleep(SETTLE_MS);
     check('accepting a challenge nobody sent does nothing', starts() === 0);
 
-    send(a, { type: 'webrtc-ping-offer', from: a.uid, to: b.uid, offer: {} });
+    send(a, { type: 'challenge', to: b.uid });
     await sleep(SETTLE_MS);
     requestMatch(a, a, b);
     await sleep(SETTLE_MS);
     check('an unanswered challenge is not enough', starts() === 0);
 
-    send(b, { type: 'webrtc-ping-decline', from: b.uid, to: a.uid });
-    send(b, { type: 'webrtc-ping-answer', from: b.uid, to: a.uid, answer: {} });
+    send(b, { type: 'challenge-decline', to: a.uid });
+    send(b, { type: 'challenge-accept', to: a.uid });
     await sleep(SETTLE_MS);
     requestMatch(a, a, b);
     await sleep(SETTLE_MS);

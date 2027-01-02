@@ -1,13 +1,14 @@
 const { getAuth } = require('firebase-admin/auth')
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
 const { isTestAccount } = require('../shared/mock-players')
+const { isStaff, roleOf } = require('../shared/roles')
 const { searchPlayers } = require('./playerNames')
+const { withTag } = require('./playerTags')
 
 // firebase related commands
 const db = getFirestore()
 
 const usersRef = db.collection('users')
-const logInUserRef = db.collection('logged-in')
 const DEFAULT_RPS_ELO = 1200
 
 function sanitizeUserRecord(data) {
@@ -15,6 +16,7 @@ function sanitizeUserRecord(data) {
 const allowedFields = [
         'uid',
         'userName',
+        'tag',
         'userProfilePic',
         'userTitle',
         'accountElo',
@@ -27,6 +29,7 @@ const allowedFields = [
         'pingLon',
         'gravEmail',
         'role',
+        'isPriority',
         'assignedFlairs',
         'rpsElo',
         'sidePreferences',
@@ -155,33 +158,6 @@ async function setSidePreference(ownerUid, opponentUid, side) {
     }
 }
 
-async function addLoggedInUser(userEmail, token) {
-    if (userEmail && token) {
-        await logInUserRef.doc(userEmail).set({
-            token,
-        })
-    }
-}
-
-async function fetchLoggedInUser(userEmail) {
-    if (userEmail && userEmail.length) {
-        const doc = await logInUserRef.doc(userEmail).get()
-        if (doc.exists) {
-            return true
-        }
-        return false
-    }
-    return 'something something'
-}
-
-async function removeLoggedInUser(userEmail) {
-    if (!userEmail?.length) return
-    const data = await logInUserRef.doc(userEmail).delete()
-    if (data) {
-        console.log(data)
-    }
-}
-
 async function createAccount({ name, email }, token) {
     if (!token) return
     const querySnapshot = await usersRef.where('uid', '==', token).get()
@@ -226,7 +202,7 @@ async function getUserData(uid) {
     if (!querySnapshot.empty) {
         const doc = querySnapshot.docs[0]
         const { userEmail, ...filteredData } = doc.data() // exclude email
-        return sanitizeUserRecord(filteredData)
+        return withTag(sanitizeUserRecord(filteredData))
     } else {
         return null
     }
@@ -234,8 +210,8 @@ async function getUserData(uid) {
 
 function toPublicProfile(profile) {
     if (!profile) return null
-    const { pingLat, pingLon, gravEmail, ...publicProfile } = profile
-    return publicProfile
+    const { pingLat, pingLon, gravEmail, isPriority, role, ...publicProfile } = profile
+    return { ...publicProfile, isModerator: isStaff(roleOf(profile)) }
 }
 
 async function getUserAccountByAuth(token) {
@@ -244,7 +220,7 @@ async function getUserAccountByAuth(token) {
     if (!querySnapshot.empty) {
         const doc = querySnapshot.docs[0]
         const { userEmail, ...filteredData } = doc.data() // exclude email
-        return sanitizeUserRecord(filteredData)
+        return withTag(sanitizeUserRecord(filteredData))
     } else {
         return null
     }
@@ -402,14 +378,6 @@ async function grantConditionalFlair(targetUid, flair) {
     return addAssignedFlair(targetUid, flair)
 }
 
-async function isAdminUser(uid) {
-    if (!uid) return false
-    const snapshot = await usersRef.where('uid', '==', uid).limit(1).get()
-    if (snapshot.empty) return false
-    const data = snapshot.docs[0].data()
-    return typeof data.role === 'string' && data.role.toLowerCase() === 'admin'
-}
-
 /** Finds names that are close to the query, best match first. */
 async function searchUsers(query, limit) {
     // Firestore looks up at most 30 values at once.
@@ -488,19 +456,16 @@ module.exports = {
     getCustomToken,
     getUserAccountByAuth,
     getUserData,
+    getUserDocByUid,
     toPublicProfile,
     getAllTitles,
     updateUserLocation,
     createAccount,
-    removeLoggedInUser,
-    fetchLoggedInUser,
-    addLoggedInUser,
     searchUsers,
     sanitizeUserRecord,
     toPublicProfile,
     createTitleFlair,
     assignTitleFlair,
-    isAdminUser,
     createConditionalFlair,
     getConditionalFlairs,
     grantConditionalFlair,

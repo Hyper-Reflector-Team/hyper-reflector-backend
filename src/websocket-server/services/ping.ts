@@ -1,11 +1,11 @@
 import axios from 'axios';
 import geoip from 'fast-geoip';
-import * as geolib from 'geolib';
 import { IncomingMessage } from 'http';
 
 import { connectedUsers, userLobby } from '../state';
-import { ConnectedUser, EstimatePingUsersPayload, MessageContext } from '../types';
+import { ConnectedUser, MessageContext } from '../types';
 import { broadcastUserList, syncUserToLobby } from './lobby';
+import { estimatePing } from './ping-estimate';
 import { API_URL, DEFAULT_LOBBY_ID, TRUST_PROXY } from '../config';
 
 const serverInfo = require('../../../keys/server.ts');
@@ -84,142 +84,23 @@ export async function populateGeoForUser(ctx: MessageContext, user: ConnectedUse
     syncUserToLobby(user.uid, lobbyId);
     broadcastUserList(lobbyId);
 
-    const peerPings = getPeerPingsForUser(updatedUser);
-
-    if (ctx.ws.uid === user.uid) {
-        ctx.ws.send(
-            JSON.stringify({
-                type: 'update-user-pinged',
-                data: { ...geoData, lastKnownPings: peerPings },
-            })
-        );
-
-        for (const peer of peerPings) {
-            const peerConn = connectedUsers.get(peer.id);
-            if (!peerConn || !peerConn.ws) continue;
-
-            peerConn.ws.send(
-                JSON.stringify({
-                    type: 'update-user-pinged',
-                    data: {
-                        isNewPing: true,
-                        id: updatedUser.uid,
-                        ping: peer.ping,
-                        countryCode: updatedUser.countryCode ?? 'xx',
-                        isUnstable: updatedUser.stability ?? false,
-                    },
-                })
-            );
-        }
-    }
+    sendEstimates(updatedUser);
 }
 
-function getPeerPingsForUser(sourceUser: ConnectedUser) {
-    const results: Array<{ id: string; ping: number; isUnstable?: boolean; countryCode?: string }> = [];
-
-    for (const [id, targetUser] of connectedUsers.entries()) {
-        if (id === sourceUser.uid) continue;
-
-        if (
-            !targetUser.pingLat ||
-            !targetUser.pingLon ||
-            !sourceUser.pingLat ||
-            !sourceUser.pingLon
-        ) {
-            continue;
-        }
-
-        const distance = geolib.getDistance(
-            { latitude: sourceUser.pingLat, longitude: sourceUser.pingLon },
-            { latitude: targetUser.pingLat, longitude: targetUser.pingLon }
-        );
-
-        const distanceKm = distance / 1000;
-        const estimatedRTT = Math.round(distanceKm / 200 + 20);
-
-        results.push({
-            id: targetUser.uid,
-            ping: estimatedRTT,
-            isUnstable: targetUser.stability ?? false,
-            countryCode: targetUser.countryCode ?? 'xx',
-        });
-    }
-
-    return results;
+function sendTo({ ws }: ConnectedUser, data: unknown) {
+    if (ws?.readyState === ws?.OPEN) ws.send(JSON.stringify({ type: 'update-user-pinged', data }));
 }
 
-export async function handleEstimatePing(ctx: MessageContext, uid: string, data: EstimatePingUsersPayload, attempt = 1) {
-    if (!data?.userB) return;
+/** Updates everyone's ping to this player, for as long as they haven't measured it. */
+export function sendEstimates(user: ConnectedUser) {
+    const { uid, pingLat, pingLon, ip, countryCode } = user;
+    const lastKnownPings: Array<{ id: string; ping: number; countryCode: string }> = [];
 
-    const userAResponse = await axios.post(
-        `${API_URL}/get-user-server`,
-        { userUID: uid },
-        {
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${serverInfo.SERVER_SECRET}`,
-            },
-        }
-    );
-
-    const userA = userAResponse.data;
-    const userB = connectedUsers.get(data.userB.id);
-
-    if (!userA?.pingLat || !userB?.pingLat) {
-        if (attempt <= 5) {
-            setTimeout(() => {
-                handleEstimatePing(ctx, uid, data, attempt + 1).catch((error) => {
-                    ctx.logger.error('Failed to retry ping estimate:', error.message);
-                });
-            }, 250);
-        }
-        return;
+    for (const [id, peer] of connectedUsers) {
+        const ping = id === uid ? null : estimatePing(user, peer);
+        if (ping === null) continue;
+        lastKnownPings.push({ id, ping, countryCode: peer.countryCode ?? 'xx' });
+        sendTo(peer, { isNewPing: true, id: uid, ping, countryCode: countryCode ?? 'xx' });
     }
-
-    let distance = 1;
-    try {
-        distance = geolib.getDistance(
-            { latitude: userA.pingLat, longitude: userA.pingLon },
-            { latitude: userB.pingLat, longitude: userB.pingLon }
-        );
-    } catch (error) {
-        ctx.logger.error('geolib error:', error);
-    }
-
-    const estimatedRTT = Math.round(distance / 1000 / 200 + 20);
-    const existingPings = Array.isArray(userA.lastKnownPings) ? userA.lastKnownPings : [];
-    const filteredPings = existingPings.filter((p: any) => p.id !== data.userB.id);
-    const updatedPings = [
-        ...filteredPings,
-        {
-            id: data.userB.id,
-            ping: `${estimatedRTT}`,
-            isUnstable: data.userB.stability,
-        },
-    ];
-
-    const body = {
-        userData: {
-            lastKnownPings: updatedPings,
-        },
-        uid,
-    };
-
-    try {
-        await axios.post(
-            `${API_URL}/update-user-ping`,
-            body,
-            {
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${serverInfo.SERVER_SECRET}`,
-                },
-            }
-        );
-    } catch (err) {
-        ctx.logger.error('Failed to update user ping:', err);
-        return;
-    }
-
-    ctx.ws.send(JSON.stringify({ type: 'update-user-pinged', data: body.userData }));
+    if (pingLat !== undefined) sendTo(user, { pingLat, pingLon, countryCode, ip, lastKnownPings });
 }

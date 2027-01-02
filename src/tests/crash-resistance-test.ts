@@ -116,38 +116,21 @@ async function testJunkCoordinates() {
     );
 }
 
-async function testPingRetryFailure() {
-    let requests = 0;
-    const api = http.createServer((_req, res) => {
-        requests++;
-        res.statusCode = requests === 1 ? 200 : 429;
-        res.setHeader('Content-Type', 'application/json');
-        res.end('{}');
-    });
-    await new Promise<void>((resolve) => api.listen(0, '127.0.0.1', () => resolve()));
-    const server = await startSockets({ TEST_KEYS_API_PORT: String((api.address() as net.AddressInfo).port) });
-    const client = await connect(server, { uid: 'pinger' });
-    requests = 0;
-    client.ws.send(JSON.stringify({ type: 'estimate-ping-users', data: { userB: { id: 'b' } } }));
-    await sleep(1500);
-    check('sockets: the ping retry was exercised', requests >= 2, `${requests} request(s)`);
-    check('sockets: survives a failed ping retry', await stillServes(server), errorLine(server));
-    api.close();
-}
-
 async function testOddMessages() {
     const server = await startSockets();
     const values = [null, 5, true, 'text', [], {}, { uid: {} }];
     const types = [
         'join', 'updateSocketState', 'createLobby', 'changeLobby', 'request-match', 'spectate-request',
-        'userDisconnect', 'sendMessage', 'matchEnd', 'webrtc-ping-offer', 'peer-latency-offer', 'estimate-ping-users',
+        'userDisconnect', 'sendMessage', 'matchEnd', 'challenge', 'challenge-accept', 'challenge-decline', 'connection-quality',
+        'match-relay-address', 'match-relay-renew', 'relay-ping-login', 'relay-ping-address', 'relay-ping-results',
         'mini-game-challenge', 'mini-game-choice', 'mini-game-decline', 'mini-game-accept', 'mini-game-side-lock',
         'match-status', 'subscribeLobby', 'unsubscribeLobby', 'updateLobbyGame', 'rank-queue-accept',
         'rank-queue-decline', 'tournament-subscribe', 'tournament-unsubscribe', 'tournament-changed',
     ];
     const keys = [
         'user', 'data', 'uid', 'userUID', 'lobbyId', 'pass', 'message', 'sender', 'to', 'from', 'sessionId', 'matchId',
-        'challengerId', 'opponentId', 'playerId', 'choice', 'ownerEntry', 'tournamentId', 'gameName', 'status',
+        'challengerId', 'opponentId', 'playerId', 'choice', 'ownerEntry', 'tournamentId', 'gameName', 'status', 'ms',
+        'address', 'pings', 'ticket',
     ];
     for (const value of values) {
         const client = await connect(server, { uid: value as any, userName: value, accountElo: value });
@@ -178,18 +161,12 @@ async function post(server: Running, url: string, body: unknown, secret?: string
 
 async function testApiRoutes() {
     const idToken = 'player';
-    const userEmail = 'player@test';
     const cases: Array<[string, string, unknown, number, string?]> = [
         ['profile update', '/update-user-data', { idToken, userData: { userName: 'New' } }, 200],
         ['profile update without data', '/update-user-data', { idToken }, 400],
         ['profile update with a numeric name', '/update-user-data', { idToken, userData: { userName: 5 } }, 400],
         ['profile update without a login', '/update-user-data', { idToken: 'bad', userData: {} }, 403],
-        ['login', '/logged-in', { idToken, userEmail }, 200],
-        ['login with a bad email value', '/logged-in', { idToken, userEmail: { a: 1 } }, 500],
-        ['login without a token', '/logged-in', {}, 403],
-        ['logout', '/log-out', { idToken, userEmail }, 200],
-        ['logout with a bad email value', '/log-out', { idToken, userEmail: [1] }, 500],
-        ['internal logout with a bad email value', '/log-out-internal', { idToken, userEmail: [1] }, 500],
+        ['asking whether an email address is logged in', '/get-logged-in', { userEmail: 'player@test' }, 404],
         ['location update', '/update-user-ping', { uid: 'player', userData: { countryCode: 'us' } }, 200, 'stub-secret'],
         ['location update without data', '/update-user-ping', { uid: 'player' }, 200, 'stub-secret'],
         ['location update without the secret', '/update-user-ping', { uid: 'player', userData: {} }, 403],
@@ -240,7 +217,7 @@ async function testMissingSecret() {
 async function main() {
     try {
         await Promise.all([
-            testMalformedFrame(), testOversizedMessage(), testJunkCoordinates(), testPingRetryFailure(), testOddMessages(), testMissingSecret(), testRateLimit(),
+            testMalformedFrame(), testOversizedMessage(), testJunkCoordinates(), testOddMessages(), testMissingSecret(), testRateLimit(),
         ]);
         await testApiRoutes();
     } finally {

@@ -1,23 +1,51 @@
-const ACCEPTED_CHALLENGE_TTL_MS = 60_000;
+import { CHALLENGE_TTL_MS } from '../config';
 
-const offered = new Map<string, Set<string>>(); // challenger -> players they have challenged
-const accepted = new Map<string, Map<string, number>>(); // challenger -> opponent -> accepted at
+type Challenge = { challenger: string; opponent: string; isAccepted: boolean; expiry: NodeJS.Timeout };
+type OverReason = 'expired' | 'left';
+type OnOver = (uid: string, otherUid: string, reason: OverReason) => void;
 
-export function recordChallenge(challenger: string, opponent: string) {
-    if (!offered.has(challenger)) offered.set(challenger, new Set());
-    offered.get(challenger)!.add(opponent);
+const challenges = new Map<string, Challenge>();
+let onOver: OnOver = () => {};
+
+const keyOf = (challenger: string, opponent: string) => JSON.stringify([challenger, opponent]);
+
+/** Called for each player who still waits for something when a challenge ends without an answer or a match. */
+export function onChallengeOver(handler: OnOver) {
+    onOver = handler;
 }
 
-export function acceptChallenge(challenger: string, opponent: string) {
-    if (!offered.get(challenger)?.delete(opponent)) return;
-    if (!accepted.has(challenger)) accepted.set(challenger, new Map());
-    accepted.get(challenger)!.set(opponent, Date.now());
+function remove(challenger: string, opponent: string): Challenge | undefined {
+    const challenge = challenges.get(keyOf(challenger, opponent));
+    if (!challenge) return undefined;
+    clearTimeout(challenge.expiry);
+    challenges.delete(keyOf(challenger, opponent));
+    return challenge;
+}
+
+function save(challenger: string, opponent: string, isAccepted: boolean) {
+    remove(challenger, opponent);
+    const expiry = setTimeout(() => {
+        remove(challenger, opponent);
+        onOver(challenger, opponent, 'expired');
+        onOver(opponent, challenger, 'expired');
+    }, CHALLENGE_TTL_MS);
+    expiry.unref();
+    challenges.set(keyOf(challenger, opponent), { challenger, opponent, isAccepted, expiry });
+}
+
+export const recordChallenge = (challenger: string, opponent: string) => save(challenger, opponent, false);
+
+/** False when there is no such challenge any more. */
+export function acceptChallenge(challenger: string, opponent: string): boolean {
+    if (challenges.get(keyOf(challenger, opponent))?.isAccepted !== false) return false;
+    save(challenger, opponent, true);
+    return true;
 }
 
 function takeAccepted(challenger: string, opponent: string): boolean {
-    const acceptedAt = accepted.get(challenger)?.get(opponent);
-    accepted.get(challenger)?.delete(opponent);
-    return acceptedAt !== undefined && Date.now() - acceptedAt <= ACCEPTED_CHALLENGE_TTL_MS;
+    if (!challenges.get(keyOf(challenger, opponent))?.isAccepted) return false;
+    remove(challenger, opponent);
+    return true;
 }
 
 /** True once per accepted challenge between these two players, whichever of them sent it. */
@@ -26,15 +54,15 @@ export function consumeAcceptedChallenge(playerA: string, playerB: string): bool
 }
 
 export function clearChallengesBetween(playerA: string, playerB: string) {
-    for (const [challenger, opponent] of [[playerA, playerB], [playerB, playerA]]) {
-        offered.get(challenger)?.delete(opponent);
-        accepted.get(challenger)?.delete(opponent);
-    }
+    remove(playerA, playerB);
+    remove(playerB, playerA);
 }
 
+/** For a player who is gone. The others are told. */
 export function clearChallengesFor(uid: string) {
-    offered.delete(uid);
-    accepted.delete(uid);
-    for (const opponents of offered.values()) opponents.delete(uid);
-    for (const opponents of accepted.values()) opponents.delete(uid);
+    for (const { challenger, opponent } of [...challenges.values()]) {
+        if (challenger !== uid && opponent !== uid) continue;
+        remove(challenger, opponent);
+        onOver(challenger === uid ? opponent : challenger, uid, 'left');
+    }
 }

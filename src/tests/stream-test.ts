@@ -81,8 +81,8 @@ const choose = (client: Client, streamMatches: boolean, allowOpponent = false) =
 async function match(name: string, a: [boolean, boolean], b: [boolean, boolean], port = PORT) {
     const [p1, p2] = await Promise.all([connect(`${name}-1`, port), connect(`${name}-2`, port)]);
     await Promise.all([choose(p1, ...a), choose(p2, ...b)]);
-    await send(p1, { type: 'webrtc-ping-offer', from: p1.uid, to: p2.uid, offer: {} });
-    await send(p2, { type: 'webrtc-ping-answer', from: p2.uid, to: p1.uid, answer: {} });
+    await send(p1, { type: 'challenge', to: p2.uid });
+    await send(p2, { type: 'challenge-accept', to: p1.uid });
     await send(p1, { type: 'request-match', challengerId: p1.uid, opponentId: p2.uid, gameName: 'sfiii3nr1' });
     const matchId: string = last(p1, 'match-start').matchId;
     return { p1, p2, matchId };
@@ -206,6 +206,33 @@ async function testTrouble() {
     check('and stays off for that match', !(await listed(viewer, matchId)));
 }
 
+async function testChat() {
+    const { p1, matchId } = await match('chat', [true, false], [false, true]);
+    await send(p1, { type: 'stream-offer', matchId });
+    const [one, two] = [await connect('chat-one'), await connect('chat-two')];
+    const chats = (client: Client) => client.messages.filter((m) => m.type === 'stream-chat').map((m) => m.text);
+    const count = (client: Client) => client.messages.filter((m) => m.type === 'stream-viewers').pop()?.viewers;
+    await send(one, { type: 'stream-watch', matchId });
+    await send(two, { type: 'stream-chat', matchId, text: 'not watching' });
+    await send(p1, { type: 'stream-chat', matchId, text: 'playing' });
+    check('only viewers can chat', chats(one).length === 0);
+
+    await send(two, { type: 'stream-watch', matchId });
+    check('viewers see how many are watching', count(one) === 2 && count(two) === 2);
+    await send(two, { type: 'stream-chat', matchId, text: `  ${'a'.repeat(200)}` });
+    await send(one, { type: 'stream-chat', matchId, text: '   ' });
+    check('viewers get the message, cut to length', chats(one)[0]?.length === 120 && chats(one).length === 1 && chats(two).length === 1);
+    check('it says who wrote it', one.messages.find((m) => m.type === 'stream-chat').sender.uid === 'chat-two');
+    check('players do not see it', chats(p1).length === 0);
+
+    for (let i = 0; i < 12; i++) await send(one, { type: 'stream-chat', matchId, text: `spam ${i}` }, 5);
+    await sleep(SETTLE_MS);
+    check('flooding is stopped', chats(two).length === 9 && one.messages.some((m) => m.type === 'stream-chat-refused'));
+    await send(two, { type: 'stream-leave' });
+    check('the count goes down', count(one) === 1);
+    await send(one, { type: 'stream-leave' }, 600);
+}
+
 async function testLeaving() {
     const { p1, matchId } = await match('leaving', [true, false], [false, true]);
     await send(p1, { type: 'stream-offer', matchId });
@@ -234,7 +261,60 @@ async function testLimits() {
     check('only so many streams run at once', last(viewers[3]).reason === 'busy');
     await send(viewers[2], { type: 'stream-watch', matchId: a.matchId });
     await send(viewers[0], { type: 'stream-watch', matchId: b.matchId });
-    check('watching another stream leaves the first', (await listed(viewers[3], a.matchId))?.viewers === 1 && (await listed(viewers[3], b.matchId))?.viewers === 2);
+    check('watching another stream leaves the first', (await listed(viewers[3], a.matchId))?.viewers === 1 && (await listed(viewers[3], b.matchId))?.viewers === 2, last(viewers[3], 'match-list').matches.map((m: any) => [m.id === a.matchId ? 'a' : m.id === b.matchId ? 'b' : 'c', m.stream]));
+}
+
+async function testPriority() {
+    const [a, b, c] = await Promise.all(['one', 'two', 'three'].map((name) => match(`vip-${name}`, [true, false], [false, true])));
+    for (const { p1, matchId } of [a, b, c]) await send(p1, { type: 'stream-offer', matchId });
+    const [first, second, vip, admin, later] = await Promise.all(['vip-first', 'vip-second', 'priority-user', 'owner', 'later-user'].map((uid) => connect(uid)));
+    const watch = (client: Client, matchId = a.matchId) => send(client, { type: 'stream-watch', matchId });
+    const count = (client: Client) => client.messages.filter((m) => m.type === 'stream-viewers').pop()?.viewers;
+    const isIn = (client: Client) => last(client).type !== 'stream-refused';
+
+    await watch(first);
+    await goLive(a.p1, a.matchId);
+    await send(first, { type: 'stream-join', matchId: a.matchId, sdp: 'first' });
+    await watch(second);
+    await send(second, { type: 'stream-join', matchId: a.matchId, sdp: 'second' });
+    await watch(vip);
+    check('a priority user takes the newest spot', isIn(vip) && last(second).reason === 'replaced' && count(first) === 2);
+    check('the replaced viewer is disconnected', openOn(a.matchId, 'whep').map((s) => s.offer).join() === 'first');
+    await send(second, { type: 'stream-join', matchId: a.matchId, sdp: 'sneaking back' });
+    await send(second, { type: 'stream-chat', matchId: a.matchId, text: 'still here' });
+    check('and cannot connect or chat any more', openOn(a.matchId, 'whep').length === 1 && !first.messages.some((m) => m.type === 'stream-chat'));
+    await watch(second);
+    check('they are not let back in while it is full', last(second).reason === 'full');
+    await watch(vip);
+    check('watching again replaces nobody', count(first) === 2 && isIn(first));
+
+    await watch(admin);
+    check('owners have priority too', isIn(admin) && last(first).reason === 'replaced' && isIn(vip));
+    await watch(later);
+    check('others wait for a spot', last(later).reason === 'full');
+    await fetch(`http://127.0.0.1:${PORT}/internal/profile-changed`, {
+        method: 'POST', headers: { Authorization: 'Bearer stub-secret' }, body: JSON.stringify({ uid: later.uid }),
+    });
+    await sleep(SETTLE_MS);
+    await watch(later);
+    check('priority works right after it is given, and never replaces priority users', isIn(later) && isIn(vip) && isIn(admin) && count(vip) === 3);
+    check('nobody is told who has priority', !clients.some((client) => client.messages.some((m) => JSON.stringify(m).includes('isPriority'))));
+
+    await watch(first, b.matchId);
+    await watch(second, c.matchId);
+    check('others wait when too many streams run', last(second).reason === 'busy');
+    await watch(vip, c.matchId);
+    check('a priority user starts one more', last(c.p1).type === 'stream-go' && isIn(first));
+    const own = await match('priority-player', [true, false], [false, true]);
+    await send(own.p1, { type: 'stream-offer', matchId: own.matchId });
+    await watch(own.p1, own.matchId);
+    check('priority users still cannot watch their own match', last(own.p1).reason === 'not-streamed');
+    const refusing = await match('no-stream', [true, false], [false, false]);
+    await send(refusing.p1, { type: 'stream-offer', matchId: refusing.matchId });
+    await watch(vip, refusing.matchId);
+    check('or a match whose players did not agree', last(vip).reason === 'not-streamed');
+    for (const viewer of [first, second, vip, admin, later]) await send(viewer, { type: 'stream-leave' });
+    await sleep(500);
 }
 
 async function testBudget() {
@@ -245,6 +325,12 @@ async function testBudget() {
     const viewer = await connect('budget-viewer', PORT + 1);
     await send(viewer, { type: 'stream-watch', matchId });
     check('no new streams once the allowance is used', last(viewer).reason === 'limit-reached');
+
+    const vip = await connect('priority-late', PORT + 1);
+    await send(vip, { type: 'stream-watch', matchId });
+    check('a priority user can still start one', last(vip).type !== 'stream-refused' && last(p1).type === 'stream-go');
+    await send(viewer, { type: 'stream-watch', matchId });
+    check('without letting everyone else in', last(viewer).reason === 'limit-reached');
 
     const off = await match('off', [true, false], [true, false], PORT + 2);
     await send(off.p1, { type: 'stream-offer', matchId: off.matchId });
@@ -288,7 +374,9 @@ async function main() {
         await testWatching();
         await testMockMatches();
         await testTrouble();
+        await testChat();
         await testLeaving();
+        await testPriority();
         await testLimits();
         await testBudget();
     } finally {

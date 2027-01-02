@@ -2,6 +2,7 @@ import WebSocket, { WebSocketServer } from 'ws';
 import { connectedUsers, lobbies, lobbyMeta, lobbyTimeouts, userLobby, userSubscriptions } from '../state';
 import { AugmentedWebSocket, ConnectedUser } from '../types';
 import { DEFAULT_LOBBY_ID, LOBBY_IDLE_TIMEOUT_MS } from '../config';
+import { forgetLobbyMessages } from './deleted-messages';
 
 export function ensureLobby(lobbyId: string): Map<string, ConnectedUser> {
     if (!lobbies.has(lobbyId)) {
@@ -13,6 +14,7 @@ export function ensureLobby(lobbyId: string): Map<string, ConnectedUser> {
 const PUBLIC_USER_FIELDS = [
     'uid',
     'userName',
+    'tag',
     'displayName',
     'userProfilePic',
     'userTitle',
@@ -22,12 +24,15 @@ const PUBLIC_USER_FIELDS = [
     'knownAliases',
     'lastKnownPings',
     'stability',
+    'isModerator',
     'winStreak',
     'longestWinStreak',
     'isRankQueued',
     'isAfk',
     'currentMatchId',
     'lobbyId',
+    'connectionQuality',
+    'pingRelay',
 ] as const;
 
 export function toPublicUser(user: ConnectedUser): Record<string, unknown> {
@@ -139,6 +144,7 @@ export function removeUserFromLobby(uid: string, lobbyId: string, wss?: WebSocke
                 lobbies.delete(lobbyId);
                 lobbyTimeouts.delete(lobbyId);
                 lobbyMeta.delete(lobbyId);
+                forgetLobbyMessages(lobbyId);
                 broadcastLobbyRemoved(lobbyId, wss);
                 broadcastLobbyCounts(wss);
             }, LOBBY_IDLE_TIMEOUT_MS);
@@ -208,6 +214,7 @@ export function removeUserFromAllLobbies(uid: string, wss: WebSocketServer) {
                     lobbies.delete(lobbyId);
                     lobbyTimeouts.delete(lobbyId);
                     lobbyMeta.delete(lobbyId);
+                    forgetLobbyMessages(lobbyId);
 
                     broadcastLobbyRemoved(lobbyId, wss);
                     broadcastLobbyCounts(wss);

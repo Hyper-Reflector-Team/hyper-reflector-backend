@@ -1,5 +1,5 @@
 server.hyper-reflector.com {
-	@serverOnly path /internal /internal/* /update-user-ping* /get-user-server* /mini-game/rps-result*
+	@serverOnly path /internal /internal/* /update-user-ping* /get-user-server* /mini-game/rps-result* /log-deleted-message*
 	handle @serverOnly {
 		respond 404
 	}

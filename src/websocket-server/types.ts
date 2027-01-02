@@ -6,6 +6,8 @@ export interface SocketUser {
     email?: string;
     displayName?: string;
     userName?: string;
+    /** Tells players with the same name apart. It never changes. */
+    tag?: string;
     userProfilePic?: string;
     lobbyId?: string;
     winStreak?: number;
@@ -25,12 +27,45 @@ export type SidePreferenceEntry = {
     expiresAt: number;
 };
 
+export type Role = 'owner' | 'moderator' | 'user';
+
+/** A mute or ban. It lasts until it's lifted when `until` is null. */
+export type Punishment = { reason: string; until: number | null; at: number };
+
+export type ConnectionIssue = 'loss' | 'spikes' | 'jitter';
+
+/** Everyone in the lobby can see this. */
+export type ConnectionQuality = {
+    adapter: 'wifi' | 'wired' | 'unknown';
+    /** Null while the connection is steady. */
+    issue: ConnectionIssue | null;
+    lossPercent: number;
+    jitterMs: number;
+};
+
+/** A player's own connection, as their app measured it. */
+export type Connection = { ms: number; quality: ConnectionQuality };
+
+export type RelayPing = { id: string; ping: number };
+
 export interface ConnectedUser extends SocketUser {
     ws: AugmentedWebSocket;
     joinedAt: number;
     lastHeartbeat: number;
     profileLoaded?: boolean;
+    /** Never sent to other players. */
+    isPriority?: boolean;
+    isModerator?: boolean;
+    role?: Role;
+    mute?: Punishment | null;
     ip?: string;
+    /** Never sent to other players. */
+    connection?: Connection;
+    connectionQuality?: ConnectionQuality;
+    /** Where their app can be measured, at Cloudflare. */
+    pingRelay?: string;
+    /** Pings their app measured, by player. */
+    relayPings?: Map<string, number>;
     pingLat?: number;
     pingLon?: number;
     countryCode?: string;
@@ -54,10 +89,7 @@ export type UpdateSocketStatePayload = {
     rankQueueGameName?: string;
 };
 
-export type EstimatePingUsersPayload = {
-    userA: { id: string; stability?: boolean };
-    userB: { id: string; stability?: boolean };
-};
+export type ChallengeMessage = { type: 'challenge' | 'challenge-accept' | 'challenge-decline'; to: string; lobbyId?: string };
 
 export type SignalMessage =
     | { type: 'join'; idToken: string; user: SocketUser; lobbyId?: string; pass?: string }
@@ -75,40 +107,15 @@ export type SignalMessage =
       }
     | { type: 'userDisconnect'; userUID?: string }
     | { type: 'sendMessage'; sender: SocketUser; message: string; messageId?: string }
+    | { type: 'delete-message'; lobbyId: string; messageId: string }
     | { type: 'matchEnd'; userUID: string }
-    | { type: 'webrtc-ping-offer'; to: string; from: string; offer: unknown; lobbyId?: string }
-    | { type: 'webrtc-ping-answer'; to: string; from: string; answer: unknown }
-    | { type: 'webrtc-ping-decline'; to: string; from: string }
-    | { type: 'webrtc-ping-candidate'; to: string; from: string; candidate: unknown }
-    | { type: 'estimate-ping-users'; data: EstimatePingUsersPayload }
-    | {
-          type: 'peer-latency-offer';
-          to: string;
-          from: string;
-          measurementId: string;
-          offer: unknown;
-      }
-    | {
-          type: 'peer-latency-answer';
-          to: string;
-          from: string;
-          measurementId: string;
-          answer: unknown;
-      }
-    | {
-          type: 'peer-latency-candidate';
-          to: string;
-          from: string;
-          measurementId: string;
-          candidate: unknown;
-      }
-    | {
-          type: 'peer-latency-decline';
-          to: string;
-          from: string;
-          measurementId: string;
-          reason?: string;
-      }
+    | ChallengeMessage
+    | { type: 'connection-quality'; ms: number }
+    | { type: 'match-relay-address'; matchId: string; address: string }
+    | { type: 'match-relay-renew'; ticket: string }
+    | { type: 'relay-ping-login' }
+    | { type: 'relay-ping-address'; address: string | null }
+    | { type: 'relay-ping-results'; pings: RelayPing[] }
     | {
           type: 'mini-game-challenge';
           challengerId: string;
@@ -152,8 +159,8 @@ export type SignalMessage =
     | { type: 'rank-queue-decline'; matchId: string; uid: string }
     | { type: 'tournament-subscribe'; tournamentId: string; uid: string }
     | { type: 'tournament-unsubscribe'; tournamentId: string; uid: string }
-    | { type: 'code-create'; gameName: string }
-    | { type: 'code-join'; code: string }
+    | { type: 'code-create'; gameName: string; direct?: boolean }
+    | { type: 'code-join'; code: string; direct?: boolean }
     | { type: 'code-cancel' }
     | { type: 'spectate-request'; matchId: string; uid: string }
     | { type: 'stream-settings'; streamMatches: boolean; allowOpponent: boolean }
@@ -162,7 +169,8 @@ export type SignalMessage =
     | { type: 'stream-publish'; matchId: string; sdp: string }
     | { type: 'stream-watch'; matchId: string }
     | { type: 'stream-join'; matchId: string; sdp: string }
-    | { type: 'stream-leave' };
+    | { type: 'stream-leave' }
+    | { type: 'stream-chat'; matchId: string; text: string };
 
 export type RankQueueEntry = {
     uid: string
@@ -179,7 +187,11 @@ export type MessageHandler = (ctx: MessageContext, message: SignalMessage) => Pr
 export type AugmentedWebSocket = WebSocket & {
     uid?: string;
     guestUid?: string;
+    /** IPv6 networks count as one address. */
+    address?: string;
     isAlive?: boolean;
+    /** Anything it still sends is ignored. */
+    isBanned?: boolean;
 };
 
 export interface MessageContext {

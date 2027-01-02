@@ -3,9 +3,11 @@ const { MOCK_PLAYER, isTestAccount } = require('../shared/mock-players')
 const { InvalidRequestError } = require('./routeHelpers')
 const { createMatchTicket, requireMatchSecret } = require('../shared/match-ticket')
 const { startRecording } = require('../shared/replay-appliance')
+const { RelayUnavailableError, createRelayLogin } = require('../shared/relay-login')
 const serverInfo = require('../../keys/server.ts')
 
 const MATCH_SECRET = requireMatchSecret(serverInfo)
+const RELAY_TEST_SECONDS = 60 * 60
 
 async function startMockMatch({ gameName, playerSlot, playerName }, uid) {
     if (!isTestAccount(uid)) throw new InvalidRequestError('mock matches are not saved for this account', 403)
@@ -20,4 +22,16 @@ async function startMockMatch({ gameName, playerSlot, playerName }, uid) {
     return { matchId, ticket, replay }
 }
 
-module.exports = { startMockMatch }
+/** Lets a mock match run through Cloudflare. Only for test accounts, because the traffic can cost money. */
+async function startRelayTest(uid) {
+    if (!isTestAccount(uid)) throw new InvalidRequestError('this account cannot test the relay', 403)
+    try {
+        return await createRelayLogin(RELAY_TEST_SECONDS, uid)
+    } catch (err) {
+        if (!(err instanceof RelayUnavailableError)) throw err
+        console.warn(err.message)
+        throw new InvalidRequestError(err.reason, 503)
+    }
+}
+
+module.exports = { startMockMatch, startRelayTest }

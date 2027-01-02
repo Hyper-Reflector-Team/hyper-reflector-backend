@@ -10,7 +10,7 @@ let loading = null
 function loadPlayers() {
     loading ??= db
         .collection('users')
-        .select('uid', 'userName', 'countryCode')
+        .select('uid', 'userName', 'countryCode', 'tag')
         .get()
         .then((snapshot) => {
             const players = new Map()
@@ -24,11 +24,11 @@ function loadPlayers() {
     return loading
 }
 
-function addPlayer(players, { uid, userName, countryCode }) {
+function addPlayer(players, { uid, userName, countryCode, tag = players.get(uid)?.tag }) {
     if (!uid) return
     const known = players.get(uid)
     const name = userName ?? known?.userName
-    if (name) players.set(uid, { uid, userName: name, countryCode: countryCode ?? known?.countryCode ?? '' })
+    if (name) players.set(uid, { uid, userName: name, countryCode: countryCode ?? known?.countryCode ?? '', ...(tag && { tag }) })
 }
 
 async function rememberPlayer(player) {
@@ -72,12 +72,20 @@ function matchScore(query, userName) {
     return distance <= allowed ? 2 + distance : null
 }
 
+/** "#4821" and "Name #4821" only look at the tag, since the name may have changed. Plain digits can be either. */
+function tagScore(text, tag) {
+    const wanted = /#(\d+)\s*$/.exec(text)?.[1] ?? /^\s*(\d{4,})\s*$/.exec(text)?.[1]
+    if (!wanted || !tag?.startsWith(wanted)) return null
+    return tag === wanted ? -1 : 0
+}
+
 async function searchPlayers(text, limit = MAX_RESULTS) {
-    const query = typeof text === 'string' ? simplify(text.slice(0, MAX_QUERY_LENGTH)) : ''
+    const typed = typeof text === 'string' ? text.slice(0, MAX_QUERY_LENGTH) : ''
+    const query = simplify(typed)
     if (!query) return []
     const found = []
     for (const player of (await loadPlayers()).values()) {
-        const score = matchScore(query, player.userName)
+        const score = tagScore(typed, player.tag) ?? (typed.includes('#') ? null : matchScore(query, player.userName))
         if (score !== null) found.push({ player, score })
     }
     return found

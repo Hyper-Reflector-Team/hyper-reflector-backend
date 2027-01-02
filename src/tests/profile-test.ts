@@ -105,7 +105,7 @@ async function testClientFields(watcher: Client) {
     const lastKnownPings = [{ id: 'a', ping: 40, extra: 'x' }, null, 5, { id: 5, ping: 1 }, { id: 'b', ping: { a: 1 } }];
     const pinger = await connect('pinger', { stability: 'yes', lastKnownPings });
     const user = seen(watcher, 'pinger');
-    check('measured pings are kept and tidied', JSON.stringify(user.lastKnownPings) === '[{"id":"a","ping":40,"isUnstable":false}]');
+    check('measured pings are kept and tidied', JSON.stringify(user.lastKnownPings) === '[{"id":"a","ping":40}]');
     check('connection stability must be true or false', user.stability === false);
     pinger.ws.close();
 }
@@ -116,11 +116,11 @@ async function testReload(watcher: Client) {
     const climber = await connect('climber');
     setQueued(climber, true);
     await sleep(SETTLE_MS);
-    profiles.set('climber', saved('climber', { accountElo: 1650, winStreak: 3, userName: 'renamed' }));
+    profiles.set('climber', saved('climber', { tag: '4821', accountElo: 1650, winStreak: 3, userName: 'renamed' }));
     check('a reload needs the server secret', (await notify('climber', 'wrong')) === 403 && seen(watcher, 'climber').accountElo === 1300);
     await notify('climber');
     const user = seen(watcher, 'climber');
-    check('changes show up live', user.accountElo === 1650 && user.winStreak === 3 && user.userName === 'renamed');
+    check('changes show up live', user.accountElo === 1650 && user.winStreak === 3 && user.userName === 'renamed' && user.tag === '4821');
     check('a reload keeps the player queued', user.isRankQueued === true);
     const rival = await connect('rival');
     setQueued(rival, true);
