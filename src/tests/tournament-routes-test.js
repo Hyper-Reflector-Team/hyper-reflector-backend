@@ -353,15 +353,22 @@ const tests = {
         assert.deepStrictEqual(await t.names(), ['A', 'B', 'C'])
         assert.strictEqual(view.tournament.status, 'completed')
     },
-    async 'accounts show the code that tells them apart'() {
+    async 'accounts show their code, picture and title'() {
         await rememberPlayer({ uid: 'umehara', tag: '4821' })
         const t = await setUp('single-elim', ['A'])
         await ok(t.org('add-player', { uid: 'umehara' }))
         await ok(t.org('add-player', { uid: 'kuma' }))
         await searchPlayers('x')
-        await rememberPlayer({ uid: 'umehara', tag: '4821' })
+        const userTitle = { title: 'The Beast', color: '#fff', bgColor: '#000', border: '' }
+        await rememberPlayer({ uid: 'umehara', tag: '4821', userProfilePic: 'https://pictures.test/u.png', userTitle })
         await ok(t.org('generate-bracket'))
-        assert.deepStrictEqual((await t.view()).registrations.map((r) => r.tag), [undefined, '4821', undefined])
+        const shown = async () => (await t.view()).registrations.map((r) => [r.tag, r.userProfilePic, r.userTitle])
+        const nothing = [undefined, undefined, undefined]
+        assert.deepStrictEqual(await shown(), [nothing, ['4821', 'https://pictures.test/u.png', userTitle], nothing])
+        assert.deepStrictEqual(Object.keys((await searchPlayers('#4821'))[0]), ['uid', 'userName', 'countryCode', 'tag', 'userProfilePic', 'userTitle'])
+        await rememberPlayer({ uid: 'umehara', userProfilePic: null })
+        await ok(t.org('start'))
+        assert.deepStrictEqual(await shown(), [nothing, ['4821', undefined, userTitle], nothing])
     },
     async 'players can be disqualified and brought back, which can end and reopen the tournament'() {
         const t = await setUp('single-elim', ['A'])

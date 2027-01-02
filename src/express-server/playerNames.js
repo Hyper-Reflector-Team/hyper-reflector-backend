@@ -10,7 +10,7 @@ let loading = null
 function loadPlayers() {
     loading ??= db
         .collection('users')
-        .select('uid', 'userName', 'countryCode', 'tag')
+        .select('uid', 'userName', 'countryCode', 'tag', 'userProfilePic', 'userTitle')
         .get()
         .then((snapshot) => {
             const players = new Map()
@@ -24,11 +24,21 @@ function loadPlayers() {
     return loading
 }
 
-function addPlayer(players, { uid, userName, countryCode, tag = players.get(uid)?.tag }) {
+/** Null removes a picture or title. Anything left out stays as it was. */
+function addPlayer(players, { uid, userName, countryCode, ...changes }) {
     if (!uid) return
     const known = players.get(uid)
     const name = userName ?? known?.userName
-    if (name) players.set(uid, { uid, userName: name, countryCode: countryCode ?? known?.countryCode ?? '', ...(tag && { tag }) })
+    if (!name) return
+    const { tag = known?.tag, userProfilePic = known?.userProfilePic, userTitle = known?.userTitle } = changes
+    players.set(uid, {
+        uid,
+        userName: name,
+        countryCode: countryCode ?? known?.countryCode ?? '',
+        ...(tag && { tag }),
+        ...(userProfilePic && { userProfilePic }),
+        ...(userTitle && { userTitle }),
+    })
 }
 
 async function rememberPlayer(player) {
@@ -37,10 +47,15 @@ async function rememberPlayer(player) {
     if (players) addPlayer(players, player)
 }
 
-/** The codes of these players, by uid. */
-async function getTags(uids) {
+/** The code, picture and title of these players, by uid. */
+async function getPlayerLooks(uids) {
     const players = await loadPlayers()
-    return new Map(uids.flatMap((uid) => (players.get(uid)?.tag ? [[uid, players.get(uid).tag]] : [])))
+    return new Map(
+        uids.filter((uid) => players.has(uid)).map((uid) => {
+            const { tag, userProfilePic, userTitle } = players.get(uid)
+            return [uid, { ...(tag && { tag }), ...(userProfilePic && { userProfilePic }), ...(userTitle && { userTitle }) }]
+        })
+    )
 }
 
 const simplify = (name) => name.toLowerCase().replace(/[\s_-]+/g, '')
@@ -100,4 +115,4 @@ async function searchPlayers(text, limit = MAX_RESULTS) {
         .map(({ player }) => player)
 }
 
-module.exports = { getTags, matchScore, rememberPlayer, searchPlayers, simplify }
+module.exports = { getPlayerLooks, matchScore, rememberPlayer, searchPlayers, simplify }

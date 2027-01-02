@@ -4,7 +4,7 @@ const { isDeepStrictEqual } = require('util')
 const engine = require('./tournamentEngine')
 const { InvalidRequestError } = require('./routeHelpers')
 const { createCache } = require('./tournamentCache')
-const { getTags } = require('./playerNames')
+const { getPlayerLooks } = require('./playerNames')
 const { cleanStreamLink } = require('./streamLinks')
 const { notifyTournamentChanged } = require('./socketNotifier')
 
@@ -90,10 +90,10 @@ function getTournamentView(tournamentId) {
         const signedUp = registrations.docs.map((d) => toPublicRegistration(d.data()))
         const accounts = signedUp.filter((r) => !r.isGuest && !r.isMock).map((r) => r.uid)
         // The tournament is worth showing without them.
-        const tags = accounts.length ? await getTags(accounts).catch(() => new Map()) : new Map()
+        const looks = accounts.length ? await getPlayerLooks(accounts).catch(() => new Map()) : new Map()
         return {
             tournament: toPublicTournament(doc.id, doc.data()),
-            registrations: inSeedOrder(signedUp).map((r) => (tags.has(r.uid) ? { ...r, tag: tags.get(r.uid) } : r)),
+            registrations: inSeedOrder(signedUp).map((r) => ({ ...r, ...looks.get(r.uid) })),
             matches: matches.docs.map((d) => d.data()),
         }
     })

@@ -53,9 +53,9 @@ app.post('/validate-token', withUser(async (req, res) => {
 
 //profile api
 app.post('/update-user-data', withUser(async (req, res, { uid }) => {
-    const { userName } = await updateOwnProfile(uid, req.body.userData)
+    const updates = await updateOwnProfile(uid, req.body.userData)
     res.json({ ok: true })
-    await rememberPlayer({ uid, userName })
+    await rememberPlayer({ ...updates, uid })
     await notifyProfileChanged(uid)
 }))
 

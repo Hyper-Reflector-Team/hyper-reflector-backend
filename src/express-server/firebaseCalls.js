@@ -2,7 +2,7 @@ const { getAuth } = require('firebase-admin/auth')
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
 const { isTestAccount } = require('../shared/mock-players')
 const { isStaff, roleOf } = require('../shared/roles')
-const { searchPlayers } = require('./playerNames')
+const { rememberPlayer, searchPlayers } = require('./playerNames')
 const { withTag } = require('./playerTags')
 
 // firebase related commands
@@ -335,6 +335,7 @@ async function assignTitleFlair(targetUid, flair) {
         userTitle: normalized,
         assignedFlairs: FieldValue.arrayUnion(normalized),
     })
+    await rememberPlayer({ uid: targetUid, userTitle: normalized })
     return true
 }
 
