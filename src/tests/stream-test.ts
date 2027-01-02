@@ -341,7 +341,7 @@ async function startServer(port: number, env: Record<string, string>): Promise<C
     const fixtures = ['stub-keys', 'stub-login'].flatMap((name) => ['-r', path.join(__dirname, `fixtures/${name}.js`)]);
     const entry = path.join(__dirname, '../websocket-server/server.ts');
     const child = spawn(process.execPath, ['-r', 'ts-node/register/transpile-only', ...fixtures, entry], {
-        env: { ...process.env, VNEW_SIGNAL_PORT: String(port), ...env },
+        env: { ...process.env, VNEW_SIGNAL_PORT: String(port), VNEW_CHAT_COOLDOWN: '0', ...env },
         stdio: ['ignore', 'pipe', 'pipe'],
     });
     let output = '';

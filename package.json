@@ -22,6 +22,7 @@
     "test:match-relay": "npx ts-node src/tests/match-relay-test.ts",
     "relay:usage": "node src/shared/relay-usage.js",
     "test:pings": "npx ts-node src/tests/ping-test.ts",
+    "test:chat": "npx ts-node src/tests/chat-cooldown-test.ts",
     "test:limits": "npx ts-node src/tests/ip-limits-test.ts",
     "test:leaderboard": "node src/tests/leaderboard-test.js",
     "test:results": "node src/tests/match-results-test.js",

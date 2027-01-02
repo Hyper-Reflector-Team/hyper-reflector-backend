@@ -30,6 +30,7 @@ import { beginAddressSwap, createMatchLogins, endAddressSwap, RelayLogins, renew
 import { sendRelayProblem } from './services/relay-status';
 import { estimatePing } from './services/ping-estimate';
 import { verifyLogin } from './services/auth';
+import { takeChatTurn } from './services/chat-cooldown';
 import { closeRateLimited, failedLogins, lobbyChat, newLobbies } from './services/ip-limits';
 import { fetchProfile, onRightsChange, PLACEHOLDER_PROFILE, retryProfile, sendRights } from './services/profile';
 import { addressBlockedUntil, closeBanned, rememberAddress, updateAddressBlock } from './services/bans';
@@ -855,6 +856,12 @@ async function handleSendMessage(uid: string, viewedLobbyId: unknown, message: s
         )
             ? requestedLobbyId
             : userLobby.get(connectedSender.uid) ?? connectedSender.lobbyId ?? DEFAULT_LOBBY_ID;
+
+    const isLobbyOwner = lobbyMeta.get(lobbyId)?.ownerUid === uid;
+    if (!isLobbyOwner && !isStaff(connectedSender.role) && !takeChatTurn(uid, 'lobby', trimmedMessage)) {
+        sendToUser(uid, { type: 'rate-limited', action: 'chat' });
+        return;
+    }
 
     // Stamp the resolved lobbyId onto the sender so the broadcast carries it
     const senderWithLobby: ConnectedUser = { ...connectedSender, lobbyId };

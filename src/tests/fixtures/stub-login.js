@@ -30,11 +30,11 @@ const stubRelay = {
 const tagOf = (uid) => String(1000 + ([...uid].reduce((sum, letter) => (sum * 31 + letter.charCodeAt(0)) % 9000, 0)))
 
 const loaded = new Set()
-/** "priority-…" players have priority, "later-…" ones get it once their profile is reloaded. */
+/** "priority-…" players have priority, "later-…" ones get it once their profile is reloaded. "staff-…" players are moderators. */
 function rights(uid) {
     const isPriority = uid.startsWith('priority-') || (uid.startsWith('later-') && loaded.has(uid))
     loaded.add(uid)
-    return { isPriority }
+    return { isPriority, ...(uid.startsWith('staff-') && { role: 'moderator' }) }
 }
 
 // Tests that bring their own API set TEST_KEYS_API_PORT instead.

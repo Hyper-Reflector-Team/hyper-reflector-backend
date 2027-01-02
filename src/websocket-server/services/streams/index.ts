@@ -3,6 +3,7 @@
 import { randomUUID } from 'crypto';
 import WebSocket from 'ws';
 
+import { takeChatTurn } from '../chat-cooldown';
 import { MAX_STREAMS, MAX_STREAM_VIEWERS, STREAM_HEIGHT, STREAM_KBPS, STREAMS_ENABLED } from '../../config';
 import { activeMatches, connectedUsers, lobbies, lobbyMeta } from '../../state';
 import { SignalMessage } from '../../types';
@@ -14,6 +15,7 @@ import { addUsage, isBudgetNearlySpent, isBudgetSpent } from './usage';
 
 const { isTestAccount } = require('../../../shared/mock-players');
 const { isActive } = require('../../../shared/punishment');
+const { isStaff } = require('../../../shared/roles');
 
 const MAX_OFFER_LENGTH = 20_000;
 const MAX_CHAT_LENGTH = 120;
@@ -327,7 +329,7 @@ function chat(uid: string, matchId: string, text: unknown) {
     if (!stream?.viewers.has(uid) || !message) return;
     const sender = connectedUsers.get(uid);
     if (isActive(sender?.mute)) return send(uid, { type: 'stream-chat-refused', matchId, reason: 'muted' });
-    if (chatLimiter.isBlocked(uid)) return send(uid, { type: 'stream-chat-refused', matchId, reason: 'too-fast' });
+    if (chatLimiter.isBlocked(uid) || (!isStaff(sender?.role) && !takeChatTurn(uid, 'stream', message))) return send(uid, { type: 'stream-chat-refused', matchId, reason: 'too-fast' });
     chatLimiter.hit(uid);
     tellViewers(stream, 'stream-chat', {
         id: randomUUID(),

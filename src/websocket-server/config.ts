@@ -25,6 +25,8 @@ export const IP_LIMITS = {
 };
 /** Multiplies all of IP_LIMITS. Tests raise it, since they run many players on one machine. */
 export const IP_LIMIT_SCALE = Number(process.env.VNEW_IP_LIMIT_SCALE ?? 1);
+/** Multiplies the wait between chat messages. Tests that chat quickly set it to 0. */
+export const CHAT_COOLDOWN_SCALE = Number(process.env.VNEW_CHAT_COOLDOWN ?? 1);
 export const MATCH_CODE_TTL_MS = Number(process.env.VNEW_MATCH_CODE_TTL ?? 10 * 60_000);
 export const CHALLENGE_TTL_MS = Number(process.env.VNEW_CHALLENGE_TTL ?? 60_000);
 /** How often to ask Cloudflare whether matches can start. */
