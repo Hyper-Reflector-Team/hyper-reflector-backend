@@ -218,9 +218,9 @@ function generateBracket(participants, format, poolSize = null) {
 
 /**
  * Best first. Level players are split by the matches between them, then by games won and lost, and share a rank if
- * that is level too.
+ * that is level too. Disqualified players come last.
  */
-function getStandings(matches) {
+function getStandings(matches, out = []) {
     const rows = new Map()
     for (const match of matches) {
         for (const slot of [match.slot1, match.slot2]) {
@@ -249,6 +249,7 @@ function getStandings(matches) {
         ])
     )
     const compare = (a, b) =>
+        Number(out.includes(a.uid)) - Number(out.includes(b.uid)) ||
         b.wins - a.wins ||
         winsAgainstLevel.get(b.uid) - winsAgainstLevel.get(a.uid) ||
         b.gamesWon - b.gamesLost - (a.gamesWon - a.gamesLost)
@@ -273,9 +274,13 @@ function isDecided(matches) {
     return final.winnerUid !== null
 }
 
-function getPlacements(matches) {
+function getPlacements(matches, out = []) {
+    return rankPlayers(matches, out).map((p) => (out.includes(p.uid) ? { uid: p.uid, placement: null, note: 'Disqualified' } : p))
+}
+
+function rankPlayers(matches, out) {
     if (matches[0].bracketType === 'round-robin') {
-        return getStandings(matches).map(({ uid, rank }) => ({ uid, placement: rank }))
+        return getStandings(matches, out).map(({ uid, rank }) => ({ uid, placement: rank }))
     }
     const final = matches.find((m) => m.id === 'gf2') || matches.find((m) => !m.nextMatchId)
     const placements = [{ uid: final.winnerUid, placement: 1 }]
@@ -323,7 +328,7 @@ function checkScore(match, winnerUid, score, bestOf) {
     return [score[0], score[1]]
 }
 
-function advanceMatch(existingMatches, matchId, winnerUid, score = null) {
+function advanceMatch(existingMatches, matchId, winnerUid, score = null, out = []) {
     const matches = existingMatches.map((m) => ({ ...m }))
     const match = findMatch(matches, matchId)
     if (match.status !== 'ready') throw new Error(`Match ${matchId} is not ready to be reported (status: ${match.status})`)
@@ -338,8 +343,56 @@ function advanceMatch(existingMatches, matchId, winnerUid, score = null) {
         matches.push({ ...makeMatch('gf2', 'grand-finals', 2, 1), slot1: match.slot1, slot2: match.slot2, status: 'ready' })
     }
 
+    return withForfeits(matches, out)
+}
+
+/** Players who are out lose every match they are in, as soon as it has an opponent for them. */
+function withForfeits(matches, out) {
+    const isOut = (slot) => !!slot && !!slot.uid && out.includes(slot.uid)
+    for (;;) {
+        const match = matches.find((m) => m.status === 'ready' && (isOut(m.slot1) || isOut(m.slot2)))
+        if (!match) break
+        const [winner, loser] = isOut(match.slot2) ? [match.slot1, match.slot2] : [match.slot2, match.slot1]
+        match.forfeit = true
+        finishMatch(matches, match, winner, loser, 'reported')
+    }
     const completed = isDecided(matches)
-    return { matches, completed, placements: completed ? getPlacements(matches) : null }
+    return { matches, completed, placements: completed ? getPlacements(matches, out) : null }
+}
+
+/** Takes back forfeits, except those that a later result depends on. */
+function undoForfeits(matches) {
+    for (let changed = true; changed; ) {
+        changed = false
+        for (const { id } of matches.filter((m) => m.forfeit)) {
+            const attempt = matches.map((m) => ({ ...m }))
+            const match = findMatch(attempt, id)
+            try {
+                clearResult(attempt, match)
+            } catch {
+                continue
+            }
+            match.status = 'ready'
+            matches = attempt
+            changed = true
+        }
+    }
+    return matches
+}
+
+/** `out` are the players who were disqualified before. */
+function disqualifyPlayer(existingMatches, uid, out) {
+    if (out.includes(uid) || !isStillIn(existingMatches, uid)) throw new Error('This player is already out')
+    return withForfeits(existingMatches.map((m) => ({ ...m })), [...out, uid])
+}
+
+function bringBackPlayer(existingMatches, uid, out) {
+    if (!out.includes(uid)) throw new Error('This player was not disqualified')
+    const matches = undoForfeits(existingMatches.map((m) => ({ ...m })))
+    if (matches.some((m) => m.forfeit && m.loserUid === uid)) {
+        throw new Error('An opponent who got through has played on, so undo that result first')
+    }
+    return withForfeits(matches, out.filter((other) => other !== uid))
 }
 
 function hasPlayed(matches, uid) {
@@ -409,8 +462,17 @@ function assignSlot(
     matchId,
     slotNum,
     participant,
-    canReport = true
+    canReport = true,
+    out = []
 ) {
+    const current = existingMatches.find((m) => m.id === matchId)?.[slotKey(slotNum)]
+    if ([participant, current].some((player) => player?.uid && out.includes(player.uid))) {
+        throw new Error('Disqualified players cannot be moved')
+    }
+    return { matches: withForfeits(placePlayer(existingMatches, matchId, slotNum, participant, canReport), out).matches }
+}
+
+function placePlayer(existingMatches, matchId, slotNum, participant, canReport) {
     const matches = existingMatches.map((m) => ({ ...m }))
     const target = findMatch(matches, matchId)
     const field = slotKey(slotNum)
@@ -419,7 +481,7 @@ function assignSlot(
     const isFirstRound = firstRound.includes(target)
     if (target.bracketType === 'round-robin') throw new Error('Players cannot be moved in a round robin')
     if (isPlayed(target)) throw new Error('This match has already been played')
-    if (participant && current && current.uid === participant.uid) return { matches }
+    if (participant && current && current.uid === participant.uid) return matches
 
     if (participant) {
         const played = hasPlayed(matches, participant.uid)
@@ -427,12 +489,12 @@ function assignSlot(
         if (played && !stillIn) throw new Error(`${participant.userName} is already out`)
         if (!current) {
             if (!canReport) throw new Error('Players can only move forward while the tournament is in progress')
-            return { matches: movePlayerForward(matches, participant, matchId, slotNum) }
+            return movePlayerForward(matches, participant, matchId, slotNum)
         }
         if (target.status === 'bye' && (played || (current.uid && hasPlayed(matches, current.uid)))) {
             throw new Error('Someone who has already played cannot go back to this place')
         }
-        if (current.uid) return { matches: swapPlayers(matches, current, participant) }
+        if (current.uid) return swapPlayers(matches, current, participant)
     }
 
     if (!isFirstRound || !current) throw new Error('Only first round places can be changed like that')
@@ -440,7 +502,7 @@ function assignSlot(
     if (!participant && !other.uid) throw new Error('A match needs at least one player')
 
     const source = participant && firstRound.find((m) => hasPlayer(m, participant.uid))
-    if (source === target) return { matches: swapSides(matches, target) }
+    if (source === target) return swapSides(matches, target)
     if (participant && !source && isStillIn(matches, participant.uid)) {
         throw new Error(`${participant.userName} was moved ahead, so swap them with another player instead`)
     }
@@ -450,7 +512,7 @@ function assignSlot(
     }
     refillMatch(matches, target, field, participant)
     if (isDecided(matches)) throw new Error('A bracket needs at least 2 players')
-    return { matches }
+    return matches
 }
 
 function swapSides(matches, match) {
@@ -473,10 +535,23 @@ function clearResult(matches, match) {
     match.winnerUid = null
     match.loserUid = null
     match.score = null
+    delete match.forfeit
 }
 
-function revertMatch(existingMatches, matchId) {
+/** Whether someone who came out of this match went on to win by forfeit. */
+function leadsToForfeit(matches, match) {
+    return [match.nextMatchId, match.nextLoserMatchId].some((id) => {
+        const next = id && findMatch(matches, id)
+        return !!next && (!!next.forfeit || (next.status === 'bye' && leadsToForfeit(matches, next)))
+    })
+}
+
+function revertMatch(existingMatches, matchId, out = []) {
+    if (existingMatches.some((m) => m.id === matchId && m.forfeit)) {
+        throw new Error('This player was disqualified, so bring them back instead')
+    }
     let matches = existingMatches.map((m) => ({ ...m }))
+    if (leadsToForfeit(matches, findMatch(matches, matchId))) matches = undoForfeits(matches)
     const match = findMatch(matches, matchId)
     if (!isPlayed(match)) throw new Error(`Match ${matchId} has not been reported and cannot be reverted`)
 
@@ -488,7 +563,7 @@ function revertMatch(existingMatches, matchId) {
     }
     clearResult(matches, match)
     match.status = 'ready'
-    return { matches, wasFinal: isDecided(existingMatches) }
+    return { matches: withForfeits(matches, out).matches, wasFinal: isDecided(existingMatches) }
 }
 
 module.exports = {
@@ -505,4 +580,6 @@ module.exports = {
     advanceMatch,
     assignSlot,
     revertMatch,
+    disqualifyPlayer,
+    bringBackPlayer,
 }

@@ -243,6 +243,85 @@ const tests = {
         const { matches } = engine.generateBracket(players(4), 'round-robin')
         assert.throws(() => engine.assignSlot(matches, 'rr-r1-m1', 1, players(4)[3]), /round robin/)
     },
+    'disqualified players lose whatever they have left, and can be brought back'() {
+        const isOver = (matches, uid) => !matches.some((m) => uidsIn(m).includes(uid) && ['ready', 'pending'].includes(m.status))
+        // Which of two disqualified players goes on makes no difference to anyone, so it may change.
+        const sameFor = (out, a, b) => {
+            if (![a, b].some((list) => list.some((m) => m.forfeit && out.includes(m.winnerUid)))) assert.deepStrictEqual(a, b)
+        }
+        const play = (start, count) => {
+            let matches = start
+            let out = []
+            for (let step = 0; ; step++) {
+                const left = players(count).map((p) => p.uid).filter((uid) => !out.includes(uid) && !isOver(matches, uid))
+                if (left.length > 1 && Math.random() < 0.3) {
+                    const uid = pick(left)
+                    const before = matches
+                    const result = engine.disqualifyPlayer(matches, uid, out)
+                    assert.deepStrictEqual(before, matches)
+                    const undone = engine.bringBackPlayer(result.matches, uid, [...out, uid])
+                    sameFor([...out, uid], undone.matches, matches)
+                    assert.strictEqual(undone.completed, false)
+                    matches = result.matches
+                    out = [...out, uid]
+                    if (result.completed) return { ...result, out }
+                } else {
+                    const next = pick(matches.filter((m) => m.status === 'ready'))
+                    assert(next, 'stuck')
+                    assert(!uidsIn(next).some((uid) => out.includes(uid)))
+                    const result = engine.advanceMatch(matches, next.id, pick(uidsIn(next)), null, out)
+                    if (Math.random() < 0.3) {
+                        sameFor(out, engine.revertMatch(result.matches, next.id, out).matches, matches)
+                    }
+                    matches = result.matches
+                    if (result.completed) return { ...result, out }
+                }
+                assert(step < 2000)
+            }
+        }
+        const check = (start, format, count) => {
+            const { matches, placements, out } = play(start, count)
+            assert.strictEqual(placements.length, count)
+            assert(matches.every((m) => m.status === 'reported' || m.status === 'bye'))
+            for (const { uid, placement, note } of placements) {
+                if (out.includes(uid)) assert.deepStrictEqual([placement, note], [null, 'Disqualified'])
+            }
+            assert(!out.includes(placements.find((p) => p.placement === 1).uid))
+            for (const m of matches.filter((x) => x.forfeit)) assert(out.includes(m.loserUid) && m.score === null)
+        }
+        forEverySize(check, 15)
+        for (const format of ['single-elim', 'double-elim']) {
+            for (const count of [17, 40, 64]) {
+                for (let i = 0; i < 10; i++) check(engine.generateBracket(players(count), format, 8).matches, format, count)
+            }
+        }
+    },
+    'a disqualification cannot be undone once an opponent who got through has played on'() {
+        const start = engine.generateBracket(players(4), 'single-elim').matches
+        const [first, second] = firstRound(start)
+        const gone = first.slot2.uid
+        let { matches } = engine.disqualifyPlayer(start, gone, [])
+        assert.strictEqual(find(matches, first.id).winnerUid, first.slot1.uid)
+        assert.throws(() => engine.revertMatch(matches, first.id, [gone]), /bring them back/)
+        assert.throws(() => engine.disqualifyPlayer(matches, gone, [gone]), /already out/)
+        assert.throws(() => engine.bringBackPlayer(matches, first.slot1.uid, [gone]), /was not disqualified/)
+        assert.throws(() => engine.assignSlot(matches, second.id, 1, { uid: gone, userName: 'x' }, true, [gone]), /cannot be moved/)
+        matches = engine.advanceMatch(matches, second.id, second.slot1.uid, null, [gone]).matches
+        matches = engine.advanceMatch(matches, 'w-r2-m1', second.slot1.uid, null, [gone]).matches
+        assert.throws(() => engine.bringBackPlayer(matches, gone, [gone]), /undo that result first/)
+    },
+    'losing the grand final by disqualification does not lead to a second set'() {
+        let { matches } = engine.generateBracket(players(4), 'double-elim')
+        while (find(matches, 'gf1').status !== 'ready') {
+            const next = matches.find((m) => m.status === 'ready')
+            matches = engine.advanceMatch(matches, next.id, next.slot1.uid).matches
+        }
+        const { slot1, slot2 } = find(matches, 'gf1')
+        const result = engine.disqualifyPlayer(matches, slot1.uid, [])
+        assert.strictEqual(result.completed, true)
+        assert.strictEqual(find(result.matches, 'gf2'), undefined)
+        assert.deepStrictEqual(result.placements[0], { uid: slot2.uid, placement: 1 })
+    },
 }
 
 let failures = 0

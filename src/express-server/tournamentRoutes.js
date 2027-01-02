@@ -51,6 +51,8 @@ function registerTournamentRoutes(app) {
         'assign-slot': (body, uid) => data.assignSlot(body.tournamentId, body, uid),
         'report-match': (body, uid) => data.reportMatch(body.tournamentId, body, uid),
         'revert-match': (body, uid) => data.revertMatch(body.tournamentId, body.matchId, uid),
+        disqualify: (body, uid) => data.disqualify(body.tournamentId, body.uid, uid),
+        'bring-back': (body, uid) => data.bringBack(body.tournamentId, body.uid, uid),
         'player-history': (body) => data.getPlayerTournamentHistory(body.uid, body.limit, body.cursor),
     }
     for (const [name, handler] of Object.entries(userRoutes)) {

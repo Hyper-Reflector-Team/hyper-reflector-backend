@@ -65,12 +65,15 @@ const toPublicRegistration = (data) => ({
     seed: data.seed ?? null,
     isMock: data.isMock === true,
     isGuest: data.isGuest === true,
+    isDisqualified: data.isDisqualified === true,
     registeredAt: toMillis(data.registeredAt),
 })
 
 /** Players who were never given a seed come last, in the order they signed up. */
 const inSeedOrder = (registrations) =>
     [...registrations].sort((a, b) => (a.seed ?? Infinity) - (b.seed ?? Infinity) || 0)
+
+const getDisqualified = (registrations) => registrations.filter((r) => r.isDisqualified).map((r) => r.uid)
 
 const signUpOrder = (ref) => ref.collection('registrations').orderBy('registeredAt', 'asc')
 
@@ -288,7 +291,7 @@ function cleanDetails(input) {
 /** Makes the bracket again if there is one. Results would be lost, so it is too late once there are any. */
 function changeFormat({ tournament, registrations, matches }, { format, poolSize }) {
     if (!Object.hasOwn(engine.MAX_PLAYERS, format)) refuse('Unknown format')
-    if (!NOT_FINISHED.includes(tournament.status) || matches.some((m) => m.status === 'reported')) {
+    if (!NOT_FINISHED.includes(tournament.status) || matches.some((m) => m.status === 'reported') || getDisqualified(registrations).length) {
         refuse('The bracket type and pools cannot be changed once results are in')
     }
     if (registrations.length > engine.MAX_PLAYERS[format]) refuse(`This format allows up to ${engine.MAX_PLAYERS[format]} players`)
@@ -469,7 +472,33 @@ const assignSlot = (tournamentId, { matchId, slotNum, uid }, organizerUid) =>
         const player = uid ? state.registrations.find((r) => r.uid === uid) : null
         if (player === undefined) refuse('Player not found', 404)
         const canReport = state.tournament.status === 'in_progress'
-        return { matches: engine.assignSlot(state.matches, matchId, slotNum, player, canReport).matches }
+        return { matches: engine.assignSlot(state.matches, matchId, slotNum, player, canReport, getDisqualified(state.registrations)).matches }
+    })
+
+/** Ends the tournament once everything is decided. */
+const toChanges = ({ matches, completed, placements }) =>
+    completed
+        ? { matches, placements, tournament: { status: 'completed', completedAt: FieldValue.serverTimestamp() } }
+        : { matches }
+
+const withDisqualified = (registrations, uid, isDisqualified) =>
+    registrations.map((r) => (r.uid === uid ? { ...r, isDisqualified } : r))
+
+const disqualify = (tournamentId, uid, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, ['in_progress', 'paused'])
+        const result = engine.disqualifyPlayer(state.matches, uid, getDisqualified(state.registrations))
+        return { ...toChanges(result), registrations: withDisqualified(state.registrations, uid, true) }
+    })
+
+const bringBack = (tournamentId, uid, organizerUid) =>
+    changeAsOrganizer(tournamentId, organizerUid, (state) => {
+        requireStatus(state, ['in_progress', 'paused', 'completed'])
+        const { matches, completed, placements } = engine.bringBackPlayer(state.matches, uid, getDisqualified(state.registrations))
+        const changes = { matches, registrations: withDisqualified(state.registrations, uid, false) }
+        if (state.tournament.status !== 'completed') return changes
+        if (completed) return { ...changes, placements }
+        return { ...changes, placements: null, tournament: { status: 'in_progress', completedAt: null } }
     })
 
 const reportMatch = (tournamentId, { matchId, winnerUid, score }, organizerUid) =>
@@ -477,15 +506,13 @@ const reportMatch = (tournamentId, { matchId, winnerUid, score }, organizerUid) 
         requireStatus(state, ['in_progress'])
         const match = state.matches.find((m) => m.id === matchId)
         const checked = match && engine.checkScore(match, winnerUid, score, engine.getBestOf(state.tournament, state.matches, match))
-        const { matches, completed, placements } = engine.advanceMatch(state.matches, matchId, winnerUid, checked)
-        if (!completed) return { matches }
-        return { matches, placements, tournament: { status: 'completed', completedAt: FieldValue.serverTimestamp() } }
+        return toChanges(engine.advanceMatch(state.matches, matchId, winnerUid, checked, getDisqualified(state.registrations)))
     })
 
 const revertMatch = (tournamentId, matchId, organizerUid) =>
     changeAsOrganizer(tournamentId, organizerUid, (state) => {
         requireStatus(state, ['in_progress', 'paused', 'completed'])
-        const { matches, wasFinal } = engine.revertMatch(state.matches, matchId)
+        const { matches, wasFinal } = engine.revertMatch(state.matches, matchId, getDisqualified(state.registrations))
         if (!wasFinal || state.tournament.status !== 'completed') return { matches }
         return { matches, placements: null, tournament: { status: 'in_progress', completedAt: null } }
     })
@@ -523,5 +550,7 @@ module.exports = {
     assignSlot,
     reportMatch,
     revertMatch,
+    disqualify,
+    bringBack,
     getPlayerTournamentHistory,
 }

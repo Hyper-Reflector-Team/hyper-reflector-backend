@@ -84,7 +84,7 @@ const tests = {
         await ok(t.org('generate-bracket')).catch(() => {})
         const view = await t.view()
         assert.deepStrictEqual(Object.keys(view.registrations[0]).sort(), [
-            'accountElo', 'countryCode', 'isGuest', 'isMock', 'registeredAt', 'seed', 'uid', 'userName',
+            'accountElo', 'countryCode', 'isDisqualified', 'isGuest', 'isMock', 'registeredAt', 'seed', 'uid', 'userName',
         ])
         const list = await ok(get('/tournaments?limit=5'))
         assert.strictEqual(list.tournaments.find((x) => x.id === t.id).registrationCount, 1)
@@ -110,6 +110,7 @@ const tests = {
             'set-seeds': { uids: [] }, 'generate-bracket': {}, start: {}, pause: {}, resume: {}, cancel: {}, delete: {},
             'assign-slot': { matchId: 'w-r1-m1', slotNum: 1 },
             'report-match': { matchId: 'w-r1-m1', winnerUid: 'a' }, 'revert-match': { matchId: 'w-r1-m1' },
+            disqualify: { uid: await t.uid('A') }, 'bring-back': { uid: await t.uid('A') },
         }
         for (const [path, body] of Object.entries(actions)) {
             await refused(t.as('kuro', path, body), 403, /Only the organizer/)
@@ -287,6 +288,30 @@ const tests = {
         for (const length of [0, 2, 9, '3', null]) await refused(t.org('update', { bestOf: length }), 400, /Unknown match length/)
         await refused(t.org('update', { finalsBestOf: 4 }), 400, /Unknown match length/)
         await ok(t.org('update', { finalsBestOf: null }))
+    },
+    async 'players can be disqualified and brought back, which can end and reopen the tournament'() {
+        const t = await setUp('single-elim', ['A'])
+        await ok(t.org('add-player', { uid: 'kuro' }))
+        const act = (path, uid = 'kuro') => t.org(path, { uid })
+        await refused(act('disqualify'), 400, /while the tournament is registration open/)
+        await ok(t.org('start'))
+        await refused(act('disqualify', 'nobody'), 400, /already out/)
+        await refused(act('disqualify', { a: 1 }), 400, /already out/)
+        await refused(act('bring-back'), 400, /was not disqualified/)
+        await ok(act('disqualify'))
+        let view = await t.view()
+        assert.strictEqual(view.tournament.status, 'completed')
+        assert.strictEqual(view.matches[0].forfeit, true)
+        assert.deepStrictEqual(view.registrations.map((r) => r.isDisqualified), [false, true])
+        assert.strictEqual(history('kuro', t.id).note, 'Disqualified')
+        await ok(act('bring-back'))
+        view = await t.view()
+        assert.strictEqual(view.tournament.status, 'in_progress')
+        assert.strictEqual(view.matches[0].status, 'ready')
+        assert(!history('kuro', t.id))
+        await ok(t.org('pause'))
+        await ok(act('disqualify'))
+        await refused(t.org('update', { format: 'round-robin' }), 400, /once results are in/)
     },
     async 'only links to Twitch and YouTube are kept'() {
         const t = await setUp('single-elim', [], { streams: ['twitch.tv/SomeOne?x=1', 'https://youtu.be/jfKfPfyJRdk?t=5'] })
