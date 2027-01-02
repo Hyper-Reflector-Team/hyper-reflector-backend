@@ -136,6 +136,21 @@ async function testReload(watcher: Client) {
     profiles.set('climber', saved('climber', { accountElo: 1700 }));
     await Promise.all([stale, notify('climber')]);
     await sleep(500);
+    const ratings = { matchId: 'm1', game: 2, players: [
+        { uid: 'climber', before: 1684, after: 1700, won: true, opponentName: 'rival' },
+        { uid: 'gone', before: 1700, after: 1684, won: false, opponentName: 'climber' },
+    ] };
+    const tellRatings = async (secret: string) => (await fetch(`http://127.0.0.1:${PORT}/internal/ratings-changed`, {
+        method: 'POST', headers: { Authorization: `Bearer ${secret}` }, body: JSON.stringify(ratings),
+    })).status;
+    const told = (client: Client) => client.messages.filter((m) => m.type === 'rating-changed');
+    check('an Elo change needs the server secret', (await tellRatings('wrong')) === 403);
+    check('an Elo change is accepted with one player offline', (await tellRatings('stub-secret')) === 200);
+    await sleep(SETTLE_MS);
+    check('a player is told their own Elo change', JSON.stringify(told(climber)) === JSON.stringify([
+        { type: 'rating-changed', matchId: 'm1', game: 2, before: 1684, after: 1700, won: true, opponentName: 'rival' },
+    ]));
+    check('nobody else is told', told(watcher).length === 0);
     check('a slow old reload cannot undo a newer one', seen(watcher, 'climber').accountElo === 1700);
     check('reloading someone offline is harmless', (await notify('nobody')) === 200);
     climber.ws.close();

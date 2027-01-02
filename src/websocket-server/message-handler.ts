@@ -27,7 +27,7 @@ import { populateGeoForUser } from './services/ping';
 import { updateConnection } from './services/connection';
 import { handleRelayPingMessage, measuredPing } from './services/relay-pings';
 import { beginAddressSwap, createMatchLogins, endAddressSwap, RelayLogins, renewMatchLogin, setMatchAddress } from './services/match-relay';
-import { sendRankCounts } from './services/rank-counts';
+import { sendRankQueue } from './services/rank-queue';
 import { sendRelayProblem } from './services/relay-status';
 import { estimatePing } from './services/ping-estimate';
 import { verifyLogin } from './services/auth';
@@ -156,6 +156,12 @@ export function announceTournamentChange(tournamentId: string) {
     for (const uid of tournamentSubscriptions.get(tournamentId) ?? []) {
         sendToUser(uid, { type: 'tournament-changed', tournamentId });
     }
+}
+
+type RatingChange = { uid: string; before: number; after: number; won: boolean; opponentName: string | null };
+
+export function announceRatings({ matchId, game, players }: { matchId: string; game: number; players: RatingChange[] }) {
+    for (const { uid, ...change } of players) sendToUser(uid, { type: 'rating-changed', matchId, game, ...change });
 }
 
 type SerializedMatch = {
@@ -493,7 +499,7 @@ async function handleJoin(ctx: MessageContext, message: Extract<SignalMessage, {
     connectedUsers.set(uid, connectedUser);
     sendRights(connectedUser);
     sendRelayProblem(ctx.ws);
-    sendRankCounts(ctx.ws);
+    sendRankQueue(ctx.ws);
     if (!profile) retryProfile(uid);
 
     if (!isAllowed) {
@@ -560,7 +566,6 @@ async function handleUpdateSocketState(
                 queuedAt: Date.now(),
                 gameName: data.rankQueueGameName ?? 'sfiii3nr1',
             });
-            tryRankMatch(ctx.wss);
         } else {
             rankQueue.delete(data.uid);
         }
@@ -585,6 +590,8 @@ async function handleUpdateSocketState(
 
     if (lobbies.get(data.lobbyId)?.has(data.uid)) syncUserToLobby(data.uid, data.lobbyId);
     broadcastUserListForUser(data.uid);
+    // Last, so that a match found right away isn't overwritten by the state above.
+    if (rankQueue.has(data.uid)) tryRankMatch(ctx.wss);
 }
 
 /** Counts an action against the player's IP address, and tells them when they have to wait. */

@@ -1,7 +1,7 @@
 const { getFirestore, FieldValue } = require('firebase-admin/firestore')
 const { getCharacterByCode, parseMatchData } = require('./data')
 const { rememberReplay, writeReplay } = require('./replays')
-const { notifyProfileChanged } = require('./socketNotifier')
+const { notifyProfileChanged, notifyRatingsChanged } = require('./socketNotifier')
 const { MOCK_PLAYER } = require('../shared/mock-players')
 const { InvalidRequestError } = require('./routeHelpers')
 const { calculateNewElo } = require('./utils')
@@ -142,7 +142,7 @@ function characterStats(report, slot) {
 function writeRatings(transaction, report, userDocs, streakDocs) {
     const elos = userDocs.map((doc) => doc.data().accountElo || DEFAULT_ELO)
 
-    report.players.forEach((uid, slot) => {
+    return report.players.map((uid, slot) => {
         const won = report.winnerSlot === slot
         const accountElo = calculateNewElo(elos[slot], elos[1 - slot], won)
         const streak = streakDocs[slot].exists ? streakDocs[slot].data() : {}
@@ -176,6 +176,7 @@ function writeRatings(transaction, report, userDocs, streakDocs) {
             },
             { merge: true }
         )
+        return { uid, before: elos[slot], after: accountElo, won, opponentName: userDocs[1 - slot].data().userName ?? null }
     })
 }
 
@@ -221,7 +222,7 @@ async function reportMatchResult(body, uid) {
     const resultRef = db.collection('match-results').doc(`${report.matchId}-g${report.game}`)
     const sessionRef = db.collection('global-matches').doc(report.matchId)
 
-    const { status, ratingsChanged, match } = await db.runTransaction(async (transaction) => {
+    const { status, ratings, match } = await db.runTransaction(async (transaction) => {
         const result = await transaction.get(resultRef)
         const existing = result.exists ? result.data() : null
         const outcome = resolveStatus(report, existing)
@@ -255,15 +256,20 @@ async function reportMatchResult(body, uid) {
         if (!confirmed) return { status: outcome, match }
 
         writeGlobalStats(transaction, report)
-        writeRatings(transaction, report, userDocs, streakDocs)
-        return { status: outcome, ratingsChanged: true, match }
+        const ratings = writeRatings(transaction, report, userDocs, streakDocs)
+        return { status: outcome, ratings, match }
     })
     if (match) await rememberReplay(match)
 
     if (status === 'conflict') {
         console.warn(`Players disagree on the result of match ${report.matchId} game ${report.game}`)
     }
-    if (ratingsChanged) await Promise.all(report.players.map(notifyProfileChanged))
+    if (ratings) {
+        await Promise.all([
+            ...report.players.map(notifyProfileChanged),
+            notifyRatingsChanged({ matchId: report.matchId, game: report.game, players: ratings }),
+        ])
+    }
     return status
 }
 

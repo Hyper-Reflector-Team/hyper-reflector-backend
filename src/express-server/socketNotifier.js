@@ -21,4 +21,7 @@ const notifyProfileChanged = (uid) => notifySockets('profile-changed', { uid })
 /** Tells everyone who has this tournament open in the app to load it again. */
 const notifyTournamentChanged = (tournamentId) => notifySockets('tournament-changed', { tournamentId })
 
-module.exports = { notifyProfileChanged, notifyTournamentChanged }
+/** Tells both players of a game how its confirmed result changed their Elo. */
+const notifyRatingsChanged = (change) => notifySockets('ratings-changed', change)
+
+module.exports = { notifyProfileChanged, notifyRatingsChanged, notifyTournamentChanged }

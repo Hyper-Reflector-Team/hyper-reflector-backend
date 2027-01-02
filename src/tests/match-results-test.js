@@ -7,6 +7,7 @@ const { createMatchTicket } = require('../shared/match-ticket')
 const SECRET = 'stub-match-secret-'.repeat(2)
 const HOUR = 60 * 60 * 1000
 const notified = []
+const ratings = []
 let db
 
 const load = Module._load
@@ -17,7 +18,7 @@ Module._load = function (request, ...rest) {
             FieldValue,
         }
     }
-    if (request === 'axios') return { post: async (_url, body) => notified.push(body.uid) }
+    if (request === 'axios') return { post: async (url, body) => (url.endsWith('/ratings-changed') ? ratings.push(body) : notified.push(body.uid)) }
     return load.call(this, request, ...rest)
 }
 const { reportMatchResult } = require('../express-server/matchResults')
@@ -66,6 +67,23 @@ const tests = {
         assert.deepStrictEqual([elo('p1'), elo('p2')], [1216, 1184])
         assertCounted(1)
         assert.deepStrictEqual(notified, ['p1', 'p2'])
+    },
+    async 'both players are told how each confirmed game changed their Elo, once'() {
+        await report('p1', 'p1')
+        assert.deepStrictEqual(ratings, [])
+        await report('p2', 'p1')
+        await report('p2', 'p1')
+        assert.deepStrictEqual(ratings, [{
+            matchId: 'match',
+            game: 1,
+            players: [
+                { uid: 'p1', before: 1200, after: 1216, won: true, opponentName: 'p2' },
+                { uid: 'p2', before: 1200, after: 1184, won: false, opponentName: 'p1' },
+            ],
+        }])
+        await report('p1', 'p2', { game: 2 })
+        assert.deepStrictEqual(ratings[1].players.map(({ before, after }) => after - before), [-17, 17])
+        assert.deepStrictEqual(ratings[1].players.map(({ after }) => after), [elo('p1'), elo('p2')])
     },
     async 'the loser reporting is enough, and the winner reporting later adds nothing'() {
         assert.strictEqual(await report('p1', 'p2'), 'confirmed')
@@ -181,6 +199,7 @@ async function main() {
     for (const [name, test] of Object.entries(tests)) {
         db = createFirestore()
         notified.length = 0
+        ratings.length = 0
         for (const uid of ['p1', 'p2']) db.seed(`users/doc-${uid}`, { uid, userName: uid, accountElo: 1200 })
         try {
             await test()

@@ -9,11 +9,11 @@ import {
 import { admitConnection, admitMessage, closeRateLimited } from './services/ip-limits';
 import { extractClientIp } from './services/ping';
 import { addressKey } from './services/rate-limit';
-import { watchRankCounts } from './services/rank-counts';
+import { watchRankQueue } from './services/rank-queue';
 import { watchRelay } from './services/relay-status';
 import { refreshProfile } from './services/profile';
 import { onStreamChange } from './services/streams';
-import { announceTournamentChange, broadcastMatchListSnapshot, endGuestSession, forgetPlayer, handleMessage, watchRights } from './message-handler';
+import { announceRatings, announceTournamentChange, broadcastMatchListSnapshot, endGuestSession, forgetPlayer, handleMessage, watchRights } from './message-handler';
 import { connectedUsers } from './state';
 import { AugmentedWebSocket, MessageContext, SignalMessage } from './types';
 
@@ -38,6 +38,7 @@ function readRequestBody(req: http.IncomingMessage): Promise<string> {
 
 const internalEvents: Record<string, (body: any) => void> = {
     '/internal/profile-changed': ({ uid }) => void refreshProfile(uid),
+    '/internal/ratings-changed': announceRatings,
     '/internal/tournament-changed': ({ tournamentId }) => announceTournamentChange(tournamentId),
 };
 
@@ -156,7 +157,7 @@ wss.on('connection', (ws, req) => {
 
 watchRights(wss);
 watchRelay();
-watchRankCounts(wss);
+watchRankQueue(wss);
 
 const STREAM_CHANGE_DELAY_MS = 500;
 let streamChange: NodeJS.Timeout | undefined;
